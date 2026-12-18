@@ -20,11 +20,12 @@
 
 
 #include "nclx.h"
-#include "security_limits.h"
+#include "libheif/heif_experimental.h"
+#include "libheif/heif_decoding.h"
 
 #include <cassert>
-#include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,9 @@ Kr_Kb get_Kr_Kb(uint16_t matrix_coefficients_idx, uint16_t primaries_idx)
         break;
       case 9:
       case 10:
+        // TODO: case 10 is BT.2020 constant-luminance, which is not a linear matrix conversion
+        //   (Y' is derived from gamma-corrected linear luminance; Cb/Cr need EOTF inversion).
+        //   We currently fall through to the NCL coefficients, which is wrong for CL content.
         result.Kr = 0.2627f;
         result.Kb = 0.0593f;
         break;
@@ -221,50 +225,70 @@ Error color_profile_nclx::parse(BitstreamRange& range)
 {
   StreamReader::grow_status status;
   status = range.wait_for_available_bytes(7);
-  if (status != StreamReader::size_reached) {
+  if (status != StreamReader::grow_status::size_reached) {
     // TODO: return recoverable error at timeout
     return Error(heif_error_Invalid_input,
                  heif_suberror_End_of_data);
   }
 
-  m_colour_primaries = range.read16();
-  m_transfer_characteristics = range.read16();
-  m_matrix_coefficients = range.read16();
-  m_full_range_flag = (range.read8() & 0x80 ? true : false);
+  m_profile.m_colour_primaries = range.read16();
+  m_profile.m_transfer_characteristics = range.read16();
+  m_profile.m_matrix_coefficients = range.read16();
+  m_profile.m_full_range_flag = (range.read8() & 0x80 ? true : false);
 
   return Error::Ok;
 }
 
-Error color_profile_nclx::get_nclx_color_profile(struct heif_color_profile_nclx** out_data) const
+Error color_profile_nclx::parse_nclc(BitstreamRange& range)
+{
+  StreamReader::grow_status status;
+  status = range.wait_for_available_bytes(6);
+  if (status != StreamReader::grow_status::size_reached) {
+    // TODO: return recoverable error at timeout
+    return Error(heif_error_Invalid_input,
+                 heif_suberror_End_of_data);
+  }
+
+  m_profile.m_colour_primaries = range.read16();
+  m_profile.m_transfer_characteristics = range.read16();
+  m_profile.m_matrix_coefficients = range.read16();
+
+  // use full range for RGB, limited range otherwise
+  m_profile.m_full_range_flag = (m_profile.m_matrix_coefficients == 0);
+
+  return Error::Ok;
+}
+
+Error nclx_profile::get_nclx_color_profile(heif_color_profile_nclx** out_data) const
 {
   *out_data = nullptr;
 
-  struct heif_color_profile_nclx* nclx = alloc_nclx_color_profile();
+  heif_color_profile_nclx* nclx = heif_nclx_color_profile_alloc();
 
   if (nclx == nullptr) {
     return Error(heif_error_Memory_allocation_error,
                  heif_suberror_Unspecified);
   }
 
-  struct heif_error err;
+  heif_error err;
 
   nclx->version = 1;
 
   err = heif_nclx_color_profile_set_color_primaries(nclx, get_colour_primaries());
   if (err.code) {
-    free_nclx_color_profile(nclx);
+    heif_nclx_color_profile_free(nclx);
     return {err.code, err.subcode};
   }
 
   err = heif_nclx_color_profile_set_transfer_characteristics(nclx, get_transfer_characteristics());
   if (err.code) {
-    free_nclx_color_profile(nclx);
+    heif_nclx_color_profile_free(nclx);
     return {err.code, err.subcode};
   }
 
   err = heif_nclx_color_profile_set_matrix_coefficients(nclx, get_matrix_coefficients());
   if (err.code) {
-    free_nclx_color_profile(nclx);
+    heif_nclx_color_profile_free(nclx);
     return {err.code, err.subcode};
   }
 
@@ -289,31 +313,7 @@ Error color_profile_nclx::get_nclx_color_profile(struct heif_color_profile_nclx*
 }
 
 
-struct heif_color_profile_nclx* color_profile_nclx::alloc_nclx_color_profile()
-{
-  auto profile = (heif_color_profile_nclx*) malloc(sizeof(struct heif_color_profile_nclx));
-
-  if (profile) {
-    profile->version = 1;
-
-    // sRGB defaults
-    profile->color_primaries = heif_color_primaries_ITU_R_BT_709_5; // 1
-    profile->transfer_characteristics = heif_transfer_characteristic_IEC_61966_2_1; // 13
-    profile->matrix_coefficients = heif_matrix_coefficients_ITU_R_BT_601_6; // 6
-    profile->full_range_flag = true;
-  }
-
-  return profile;
-}
-
-
-void color_profile_nclx::free_nclx_color_profile(struct heif_color_profile_nclx* profile)
-{
-  free(profile);
-}
-
-
-void color_profile_nclx::set_sRGB_defaults()
+void nclx_profile::set_sRGB_defaults()
 {
   // sRGB defaults
   m_colour_primaries = 1;
@@ -323,7 +323,7 @@ void color_profile_nclx::set_sRGB_defaults()
 }
 
 
-void color_profile_nclx::set_undefined()
+void nclx_profile::set_undefined()
 {
   m_colour_primaries = 2;
   m_transfer_characteristics = 2;
@@ -332,7 +332,13 @@ void color_profile_nclx::set_undefined()
 }
 
 
-void color_profile_nclx::set_from_heif_color_profile_nclx(const struct heif_color_profile_nclx* nclx)
+bool nclx_profile::is_undefined() const
+{
+  return *this == nclx_profile::undefined();
+}
+
+
+void nclx_profile::set_from_heif_color_profile_nclx(const heif_color_profile_nclx* nclx)
 {
   if (nclx) {
     m_colour_primaries = nclx->color_primaries;
@@ -343,7 +349,17 @@ void color_profile_nclx::set_from_heif_color_profile_nclx(const struct heif_colo
 }
 
 
-void color_profile_nclx::replace_undefined_values_with_sRGB_defaults()
+void nclx_profile::copy_to_heif_color_profile_nclx(heif_color_profile_nclx* nclx)
+{
+  assert(nclx);
+  nclx->color_primaries = (enum heif_color_primaries)m_colour_primaries;
+  nclx->transfer_characteristics = (enum heif_transfer_characteristics)m_transfer_characteristics;
+  nclx->matrix_coefficients = (enum heif_matrix_coefficients)m_matrix_coefficients;
+  nclx->full_range_flag = m_full_range_flag;
+}
+
+
+void nclx_profile::replace_undefined_values_with_sRGB_defaults()
 {
   if (m_matrix_coefficients == heif_matrix_coefficients_unspecified) {
     m_matrix_coefficients = heif_matrix_coefficients_ITU_R_BT_601_6;
@@ -359,7 +375,15 @@ void color_profile_nclx::replace_undefined_values_with_sRGB_defaults()
 }
 
 
-Error Box_colr::parse(BitstreamRange& range)
+bool nclx_profile::equal_except_transfer_curve(const nclx_profile& b) const
+{
+  return (m_matrix_coefficients == b.m_matrix_coefficients &&
+          m_colour_primaries == b.m_colour_primaries &&
+          m_full_range_flag == b.m_full_range_flag);
+}
+
+
+Error Box_colr::parse(BitstreamRange& range, const heif_security_limits* limits)
 {
   StreamReader::grow_status status;
   uint32_t colour_type = range.read32();
@@ -372,6 +396,14 @@ Error Box_colr::parse(BitstreamRange& range)
       return err;
     }
   }
+  else if (colour_type == fourcc("nclc")) {
+    auto color_profile = std::make_shared<color_profile_nclx>();
+    m_color_profile = color_profile;
+    Error err = color_profile->parse_nclc(range);
+    if (err) {
+      return err;
+    }
+  }
   else if (colour_type == fourcc("prof") ||
            colour_type == fourcc("rICC")) {
     if (!has_fixed_box_size()) {
@@ -379,14 +411,14 @@ Error Box_colr::parse(BitstreamRange& range)
     }
 
     uint64_t profile_size_64 = get_box_size() - get_header_size() - 4;
-    if (profile_size_64 > MAX_COLOR_PROFILE_SIZE) {
+    if (limits->max_color_profile_size && profile_size_64 > limits->max_color_profile_size) {
       return Error(heif_error_Invalid_input, heif_suberror_Security_limit_exceeded, "Color profile exceeds maximum supported size");
     }
 
     size_t profile_size = static_cast<size_t>(profile_size_64);
 
     status = range.wait_for_available_bytes(profile_size);
-    if (status != StreamReader::size_reached) {
+    if (status != StreamReader::grow_status::size_reached) {
       // TODO: return recoverable error at timeout
       return Error(heif_error_Invalid_input,
                    heif_suberror_End_of_data);
@@ -408,49 +440,46 @@ Error Box_colr::parse(BitstreamRange& range)
 }
 
 
-std::string Box_colr::dump(Indent& indent) const
+void Box_colr::dump(std::ostream& sstr, Indent& indent, bool full_log) const
 {
-  std::ostringstream sstr;
-  sstr << Box::dump(indent);
+  Box::dump(sstr, indent, full_log);
 
   if (m_color_profile) {
-    sstr << indent << "colour_type: " << to_fourcc(get_color_profile_type()) << "\n";
-    sstr << m_color_profile->dump(indent);
+    sstr << indent << "colour_type: " << fourcc_to_string(get_color_profile_type()) << "\n";
+    m_color_profile->dump(sstr, indent, full_log);
   }
   else {
     sstr << indent << "colour_type: ---\n";
     sstr << "no color profile\n";
   }
 
-  return sstr.str();
+  return;
 }
 
 
-std::string color_profile_raw::dump(Indent& indent) const
+void color_profile_raw::dump(std::ostream& sstr, Indent& indent, bool full_log) const
 {
-  std::ostringstream sstr;
   sstr << indent << "profile size: " << m_data.size() << "\n";
-  return sstr.str();
+  return;
 }
 
 
-std::string color_profile_nclx::dump(Indent& indent) const
+void color_profile_nclx::dump(std::ostream& sstr, Indent& indent, bool full_log) const
 {
-  std::ostringstream sstr;
-  sstr << indent << "colour_primaries: " << m_colour_primaries << "\n"
-       << indent << "transfer_characteristics: " << m_transfer_characteristics << "\n"
-       << indent << "matrix_coefficients: " << m_matrix_coefficients << "\n"
-       << indent << "full_range_flag: " << m_full_range_flag << "\n";
-  return sstr.str();
+  sstr << indent << "colour_primaries: " << m_profile.m_colour_primaries << "\n"
+       << indent << "transfer_characteristics: " << m_profile.m_transfer_characteristics << "\n"
+       << indent << "matrix_coefficients: " << m_profile.m_matrix_coefficients << "\n"
+       << indent << "full_range_flag: " << m_profile.m_full_range_flag << "\n";
+  return;
 }
 
 
 Error color_profile_nclx::write(StreamWriter& writer) const
 {
-  writer.write16(m_colour_primaries);
-  writer.write16(m_transfer_characteristics);
-  writer.write16(m_matrix_coefficients);
-  writer.write8(m_full_range_flag ? 0x80 : 0x00);
+  writer.write16(m_profile.m_colour_primaries);
+  writer.write16(m_profile.m_transfer_characteristics);
+  writer.write16(m_profile.m_matrix_coefficients);
+  writer.write8(m_profile.m_full_range_flag ? 0x80 : 0x00);
 
   return Error::Ok;
 }
@@ -481,3 +510,71 @@ Error Box_colr::write(StreamWriter& writer) const
 }
 
 
+
+
+nclx_profile consolidate_colr_and_bitstream_nclx(const nclx_profile& colr_nclx,
+                                                 const nclx_profile& bitstream_nclx,
+                                                 const heif_decoding_options& options,
+                                                 std::vector<Error>& warnings)
+{
+  // Since we have a colr box, we overwrite the bitstream's CICP parameter
+  // with that parameter from the colr box.
+  nclx_profile consolidated_nclx = colr_nclx;
+
+  // If the decoder plugin populated an NCLX profile from the bitstream's
+  // color signalling (e.g. HEVC SPS VUI, AV1 sequence header), compare it
+  // against the colr box. Per ISO/IEC 14496-12 and ISO/IEC 23000-22 (MIAF)
+  // the colr box overrides the bitstream, but a mismatch is a strong
+  // indication of a muxer bug.
+  if (!bitstream_nclx.is_defined()) {
+    return consolidated_nclx;
+  }
+
+  // Check whether there is a CICP mismatch between the colr box and the compressed bitstream
+  // If yes, output a warning.
+
+  auto cicp_mismatch = [](uint16_t bs, uint16_t cr) {
+    return bs != 2 /*unspecified*/ && cr != 2 && bs != cr;
+  };
+
+  if (cicp_mismatch(bitstream_nclx.m_colour_primaries,        colr_nclx.m_colour_primaries)        ||
+      cicp_mismatch(bitstream_nclx.m_transfer_characteristics, colr_nclx.m_transfer_characteristics) ||
+      cicp_mismatch(bitstream_nclx.m_matrix_coefficients,     colr_nclx.m_matrix_coefficients)     ||
+      bitstream_nclx.m_full_range_flag != colr_nclx.m_full_range_flag) {
+    std::stringstream msg;
+    msg << "colr box NCLX ("
+        << colr_nclx.m_colour_primaries << "/"
+        << colr_nclx.m_transfer_characteristics << "/"
+        << colr_nclx.m_matrix_coefficients << "/"
+        << (colr_nclx.m_full_range_flag ? "full" : "limited")
+        << ") disagrees with bitstream signalling ("
+        << bitstream_nclx.m_colour_primaries << "/"
+        << bitstream_nclx.m_transfer_characteristics << "/"
+        << bitstream_nclx.m_matrix_coefficients << "/"
+        << (bitstream_nclx.m_full_range_flag ? "full" : "limited")
+        << "); colr takes precedence per ISO/IEC 14496-12 and ISO/IEC 23000-22 (MIAF)";
+    warnings.emplace_back(heif_error_Invalid_input,
+                          heif_suberror_NCLX_colr_VUI_mismatch,
+                          msg.str());
+  }
+
+  // Fix full-range flag in images that are probably broken.
+
+  if (options.version >= 9 && options.autocorrect_broken_input) {
+
+    // Some Sony cameras mis-tag full_range_flag=0 in colr while the bitstream VUI is correct (full_range_flag=1), see issue #1770.
+    // Rationale for the fix: if the bitstream explicitly says full_range=1, it probably does with for a reason.
+    // Thus, we keep the full-range flag.
+
+    if (bitstream_nclx.get_full_range_flag() == true &&
+        colr_nclx.get_full_range_flag() == false) {
+      warnings.emplace_back(heif_error_Invalid_input,
+                            heif_suberror_NCLX_colr_VUI_mismatch,
+                            "Autocorrecting full-range flag to ON (colr=limited, bitstream=full)");
+
+      consolidated_nclx.set_full_range_flag(true);
+    }
+  }
+
+  return consolidated_nclx;
+}

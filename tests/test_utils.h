@@ -24,18 +24,55 @@
   SOFTWARE.
 */
 
+#include <cstdint>
 #include <string>
+#include <vector>
 #include "libheif/heif.h"
 
-struct heif_context * get_context_for_test_file(std::string filename);
-struct heif_context * get_context_for_local_file(std::string filename);
+#include <filesystem>
 
-struct heif_image_handle * get_primary_image_handle(heif_context *context);
+namespace fs = std::filesystem;
 
-struct heif_image * get_primary_image(heif_image_handle * handle);
-struct heif_image * get_primary_image_mono(heif_image_handle * handle);
-struct heif_image * get_primary_image_ycbcr(heif_image_handle * handle, heif_chroma chroma);
+heif_context * get_context_for_test_file(std::string filename);
+heif_context * get_context_for_local_file(std::string filename);
+
+heif_image_handle * get_primary_image_handle(heif_context *context);
+
+heif_image * get_primary_image(heif_image_handle * handle);
+heif_image * get_primary_image_mono(heif_image_handle * handle);
+heif_image * get_primary_image_ycbcr(heif_image_handle * handle, heif_chroma chroma);
 
 void fill_new_plane(heif_image* img, heif_channel channel, int w, int h);
 
-struct heif_image * createImage_RGB_planar();
+heif_image * createImage_RGB_planar();
+
+std::string get_path_for_heifio_test_file(std::string filename);
+
+heif_encoder* get_encoder_or_skip_test(heif_compression_format format);
+
+fs::path get_tests_output_dir();
+
+std::string get_tests_output_file_path(const char* filename);
+
+
+// --- Helpers to build ISOBMFF byte streams for synthetic test files ---
+
+// Append a big-endian integer.
+void put_u32_be(std::vector<uint8_t>& out, uint32_t v);
+void put_u16_be(std::vector<uint8_t>& out, uint16_t v);
+
+// Append the four characters of a box type or brand.
+void append_fourcc(std::vector<uint8_t>& out, const char fourcc[4]);
+
+// Append a null-terminated string, including the terminator.
+void append_cstr(std::vector<uint8_t>& out, const char* s);
+
+// Append the contents of another byte vector.
+void append(std::vector<uint8_t>& out, const std::vector<uint8_t>& v);
+
+// Build a box, or a full box with version and flags, from its type and payload.
+std::vector<uint8_t> make_box(const char fourcc[4],
+                              const std::vector<uint8_t>& payload,
+                              bool is_full_box = false,
+                              uint8_t version = 0,
+                              uint32_t flags = 0);

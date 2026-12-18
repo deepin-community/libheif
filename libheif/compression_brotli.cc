@@ -24,15 +24,25 @@
 
 const size_t BUF_SIZE = (1 << 18);
 #include <brotli/decode.h>
+#include <brotli/encode.h>
 #include <cstring>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "error.h"
+#include "security_limits.h"
 
-Error decompress_brotli(const std::vector<uint8_t> &compressed_input, std::vector<uint8_t> *output)
+
+Result<std::vector<uint8_t>> decompress_brotli(const std::vector<uint8_t> &compressed_input,
+                                               const heif_security_limits* limits,
+                                               uint64_t max_output_size,
+                                               MetadataDecompressionBudget* work_budget)
 {
+    if (work_budget && work_budget->exhausted()) {
+        return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
+                     "Total metadata decompression budget exceeded");
+    }
     BrotliDecoderResult result = BROTLI_DECODER_RESULT_ERROR;
     std::vector<uint8_t> buffer(BUF_SIZE, 0);
     size_t available_in = compressed_input.size();
@@ -42,19 +52,57 @@ Error decompress_brotli(const std::vector<uint8_t> &compressed_input, std::vecto
 
     std::unique_ptr<BrotliDecoderState, void(*)(BrotliDecoderState*)> state(BrotliDecoderCreateInstance(0, 0, 0), BrotliDecoderDestroyInstance);
 
+    std::vector<uint8_t> output;
+
+    // Track the growth of `output` against the security limits. Without this, a
+    // high-ratio "decompression bomb" would expand a few KB of input into GBs of
+    // output, bypassing max_memory_block_size / max_total_memory (GHSA-24wx-9w62-c96w).
+    MemoryHandle output_memory_handle;
+
+    // Append the data decoded into `buffer` to `output`.
+    auto append_decoded_data = [&]() -> Error {
+        size_t n_new_bytes = static_cast<size_t>(std::distance(buffer.data(), next_output));
+
+        // Stop as soon as there is more data than the caller expects. This keeps a
+        // decompression bomb from inflating up to the security limits when the size
+        // of the decompressed data is known in advance (GHSA-fcmw-5764-7rq8).
+        if (n_new_bytes > max_output_size - output.size()) {
+            return Error(heif_error_Invalid_input, heif_suberror_Decompression_invalid_data,
+                         "Decompressed brotli data is larger than expected.");
+        }
+
+        if (Error memErr = output_memory_handle.alloc(n_new_bytes, limits, "brotli decompression output")) {
+            return memErr;
+        }
+
+        output.insert(output.end(), buffer.data(), buffer.data() + n_new_bytes);
+        return Error::Ok;
+    };
+
     while (true)
     {
         result = BrotliDecoderDecompressStream(state.get(), &available_in, &next_in, &available_out, &next_output, 0);
 
+        // Count bytes produced on failed attempts and before output-size checks.
+        size_t produced = static_cast<size_t>(std::distance(buffer.data(), next_output));
+        if (work_budget && !work_budget->consume(produced)) {
+            return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
+                         "Total metadata decompression budget exceeded");
+        }
+
         if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
         {
-            output->insert(output->end(), buffer.data(), buffer.data() + std::distance(buffer.data(), next_output));
+            if (Error err = append_decoded_data()) {
+                return err;
+            }
             available_out = buffer.size();
             next_output = buffer.data();
         }
         else if (result == BROTLI_DECODER_RESULT_SUCCESS)
         {
-            output->insert(output->end(), buffer.data(), buffer.data() + std::distance(buffer.data(), next_output));
+            if (Error err = append_decoded_data()) {
+                return err;
+            }
             break;
         }
         else if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT)
@@ -79,7 +127,47 @@ Error decompress_brotli(const std::vector<uint8_t> &compressed_input, std::vecto
         }
     }
 
-    return Error::Ok;
+    return output;
+}
+
+
+std::vector<uint8_t> compress_brotli(const uint8_t* input, size_t size)
+{
+  std::unique_ptr<BrotliEncoderState, void(*)(BrotliEncoderState*)> state(BrotliEncoderCreateInstance(nullptr, nullptr, nullptr), BrotliEncoderDestroyInstance);
+
+  size_t available_in = size;
+  const uint8_t* next_in = input;
+
+  std::vector<uint8_t> tmp(BUF_SIZE);
+  size_t available_out = BUF_SIZE;
+  uint8_t* next_out = tmp.data();
+
+  std::vector<uint8_t> result;
+
+  for (;;) {
+    BROTLI_BOOL success = BrotliEncoderCompressStream(state.get(),
+                                                      BROTLI_OPERATION_FINISH,
+                                                      &available_in,
+                                                      &next_in,
+                                                      &available_out,
+                                                      &next_out,
+                                                      nullptr);
+    if (!success) {
+      return {};
+    }
+
+    if (next_out != tmp.data()) {
+      result.insert(result.end(), tmp.data(), tmp.data() + std::distance(tmp.data(), next_out));
+      available_out = BUF_SIZE;
+      next_out = tmp.data();
+    }
+
+    if (BrotliEncoderIsFinished(state.get())) {
+      break;
+    }
+  }
+
+  return result;
 }
 
 #endif

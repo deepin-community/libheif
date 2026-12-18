@@ -37,6 +37,7 @@ static void TestDecodeImage(struct heif_context* ctx,
   (void) primary;
   int width = heif_image_handle_get_width(handle);
   int height = heif_image_handle_get_height(handle);
+  (void)width; (void)height;
   assert(width >= 0);
   assert(height >= 0);
   int metadata_count = heif_image_handle_get_number_of_metadata_blocks(handle, nullptr);
@@ -47,11 +48,16 @@ static void TestDecodeImage(struct heif_context* ctx,
   int metadata_ids_count = heif_image_handle_get_list_of_metadata_block_IDs(handle, nullptr, metadata_ids,
                                                                             metadata_count);
   assert(metadata_count == metadata_ids_count);
+  (void)metadata_ids_count;
   for (int i = 0; i < metadata_count; i++) {
     heif_image_handle_get_metadata_type(handle, metadata_ids[i]);
     heif_image_handle_get_metadata_content_type(handle, metadata_ids[i]);
     size_t metadata_size = heif_image_handle_get_metadata_size(handle, metadata_ids[i]);
-    assert(metadata_size < filesize);
+
+    // This assertion is invalid. Metadata can in fact be larger than the file if there are several
+    // overlapping iloc extents. Does not make much sense, but it is technically valid.
+    //assert(metadata_size < filesize);
+
     uint8_t* metadata_data = static_cast<uint8_t*>(malloc(metadata_size));
     assert(metadata_data);
     heif_image_handle_get_metadata(handle, metadata_ids[i], metadata_data);
@@ -97,6 +103,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 
   ctx = heif_context_alloc();
   assert(ctx);
+
+  auto* limits = heif_context_get_security_limits(ctx);
+  limits->max_total_memory = UINT64_C(2) * 1024 * 1024 * 1024;
+  limits->max_memory_block_size = 128 * 1024 * 1024; // 128 MB
+
+  // Also bound the image size itself. libheif's memory accounting only covers its own
+  // allocations, but the codec libraries allocate their frame buffers before libheif
+  // sees anything (dav1d needs ~12.5 bytes/pixel for a frame header alone). Under MSan,
+  // where every allocation costs about three times its size in RSS, a 56 Mpixel AV1 frame
+  // header was enough to exceed libFuzzer's 2560 MB limit.
+  limits->max_image_size_pixels = 16 * 1024 * 1024; // 16 Mpixel
+
   err = heif_context_read_from_memory(ctx, data, size, nullptr);
   if (err.code != heif_error_Ok) {
     // Not a valid HEIF file passed (which is most likely while fuzzing).

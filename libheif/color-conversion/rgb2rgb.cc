@@ -28,11 +28,21 @@
 std::vector<ColorStateWithCost>
 Op_RGB_to_RGB24_32::state_after_conversion(const ColorState& input_state,
                                            const ColorState& target_state,
-                                           const heif_color_conversion_options& options) const
+                                           const heif_color_conversion_options& options,
+                                           const heif_color_conversion_options_ext& options_ext) const
 {
   if (input_state.colorspace != heif_colorspace_RGB ||
       input_state.chroma != heif_chroma_444 ||
-      input_state.bits_per_pixel != 8) {
+      input_state.bits_per_pixel_R != 8) {
+    return {};
+  }
+
+  if (input_state.has_alpha() && input_state.bits_per_pixel_alpha != input_state.bits_per_pixel_R) {
+    return {};
+  }
+
+  // The interleaved output has one depth for all components.
+  if (!input_state.color_channels_have_same_bpp()) {
     return {};
   }
 
@@ -45,71 +55,73 @@ Op_RGB_to_RGB24_32::state_after_conversion(const ColorState& input_state,
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_interleaved_RGBA;
-  output_state.has_alpha = true;
-  output_state.bits_per_pixel = 8;
+  output_state.set_color_bits_per_pixel(8);
+  output_state.bits_per_pixel_alpha = 8;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
   // --- convert to RGB (without alpha)
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_interleaved_RGB;
-  output_state.has_alpha = false;
-  output_state.bits_per_pixel = 8;
+  output_state.set_color_bits_per_pixel(8);
+  output_state.bits_per_pixel_alpha = 0;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RGB_to_RGB24_32::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                        const ColorState& input_state,
                                        const ColorState& target_state,
-                                       const heif_color_conversion_options& options) const
+                                       const heif_color_conversion_options& options,
+                                       const heif_color_conversion_options_ext& options_ext,
+                                       const heif_security_limits* limits) const
 {
   bool has_alpha = input->has_channel(heif_channel_Alpha);
-  bool want_alpha = target_state.has_alpha;
+  bool want_alpha = target_state.has_alpha();
 
   if (input->get_bits_per_pixel(heif_channel_R) != 8 ||
       input->get_bits_per_pixel(heif_channel_G) != 8 ||
       input->get_bits_per_pixel(heif_channel_B) != 8) {
-    return nullptr;
+    return Error::InternalError;
   }
 
   if (has_alpha && input->get_bits_per_pixel(heif_channel_Alpha) != 8) {
-    return nullptr;
+    return Error::InternalError;
   }
 
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
 
   outimg->create(width, height, heif_colorspace_RGB,
                  want_alpha ? heif_chroma_interleaved_32bit : heif_chroma_interleaved_24bit);
 
-  if (!outimg->add_plane(heif_channel_interleaved, width, height, 8)) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_interleaved, width, height, 8, limits)) {
+    return err;
   }
 
   const uint8_t* in_r, * in_g, * in_b, * in_a = nullptr;
-  int in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
+  size_t in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
 
   uint8_t* out_p;
-  int out_p_stride = 0;
+  size_t out_p_stride = 0;
 
-  in_r = input->get_plane(heif_channel_R, &in_r_stride);
-  in_g = input->get_plane(heif_channel_G, &in_g_stride);
-  in_b = input->get_plane(heif_channel_B, &in_b_stride);
-  out_p = outimg->get_plane(heif_channel_interleaved, &out_p_stride);
+  in_r = input->get_channel_memory(heif_channel_R, &in_r_stride);
+  in_g = input->get_channel_memory(heif_channel_G, &in_g_stride);
+  in_b = input->get_channel_memory(heif_channel_B, &in_b_stride);
+  out_p = outimg->get_channel_memory(heif_channel_interleaved, &out_p_stride);
 
   if (has_alpha) {
-    in_a = input->get_plane(heif_channel_Alpha, &in_a_stride);
+    in_a = input->get_channel_memory(heif_channel_Alpha, &in_a_stride);
   }
 
-  int x, y;
+  uint32_t x, y;
   for (y = 0; y < height; y++) {
 
     if (has_alpha && want_alpha) {
@@ -146,13 +158,28 @@ Op_RGB_to_RGB24_32::convert_colorspace(const std::shared_ptr<const HeifPixelImag
 std::vector<ColorStateWithCost>
 Op_RGB_HDR_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
                                                   const ColorState& target_state,
-                                                  const heif_color_conversion_options& options) const
+                                                  const heif_color_conversion_options& options,
+                                                  const heif_color_conversion_options_ext& options_ext) const
 {
   // Note: no input alpha channel required. It will be filled up with 0xFF.
 
   if (input_state.colorspace != heif_colorspace_RGB ||
       input_state.chroma != heif_chroma_444 ||
-      input_state.bits_per_pixel == 8) {
+      input_state.bits_per_pixel_R <= 8) {
+    return {};
+  }
+
+  // All planes, alpha included, are read as uint16_t samples.
+  if (!input_state.all_channels_have_bytes_per_sample(2)) {
+    return {};
+  }
+
+  if (input_state.has_alpha() && input_state.bits_per_pixel_alpha != input_state.bits_per_pixel_R) {
+    return {};
+  }
+
+  // The interleaved output has one depth for all components.
+  if (!input_state.color_channels_have_same_bpp()) {
     return {};
   }
 
@@ -162,13 +189,13 @@ Op_RGB_HDR_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
 
   // --- convert to RRGGBB_BE
 
-  if (input_state.has_alpha == false) {
+  if (!input_state.has_alpha()) {
     output_state.colorspace = heif_colorspace_RGB;
     output_state.chroma = heif_chroma_interleaved_RRGGBB_BE;
-    output_state.has_alpha = false;
-    output_state.bits_per_pixel = input_state.bits_per_pixel;
+    output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+    output_state.bits_per_pixel_alpha = 0;
 
-    states.push_back({output_state, SpeedCosts_Unoptimized});
+    states.emplace_back(output_state, SpeedCosts_Unoptimized);
   }
 
 
@@ -176,68 +203,76 @@ Op_RGB_HDR_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_interleaved_RRGGBBAA_BE;
-  output_state.has_alpha = true;
-  output_state.bits_per_pixel = input_state.bits_per_pixel;
+  output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+  output_state.bits_per_pixel_alpha = input_state.bits_per_pixel_R;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RGB_HDR_to_RRGGBBaa_BE::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                               const ColorState& input_state,
                                               const ColorState& target_state,
-                                              const heif_color_conversion_options& options) const
+                                              const heif_color_conversion_options& options,
+                                              const heif_color_conversion_options_ext& options_ext,
+                                              const heif_security_limits* limits) const
 {
-  if (input->get_bits_per_pixel(heif_channel_R) == 8 ||
-      input->get_bits_per_pixel(heif_channel_G) == 8 ||
-      input->get_bits_per_pixel(heif_channel_B) == 8) {
-    return nullptr;
+  if (bytes_per_sample_for_bit_depth(input->get_bits_per_pixel(heif_channel_R)) != 2 ||
+      bytes_per_sample_for_bit_depth(input->get_bits_per_pixel(heif_channel_G)) != 2 ||
+      bytes_per_sample_for_bit_depth(input->get_bits_per_pixel(heif_channel_B)) != 2) {
+    return Error::InternalError;
   }
 
   bool input_has_alpha = input->has_channel(heif_channel_Alpha);
-  bool output_has_alpha = input_has_alpha || target_state.has_alpha;
+  bool output_has_alpha = input_has_alpha || target_state.has_alpha();
 
   if (input_has_alpha) {
-    if (input->get_bits_per_pixel(heif_channel_Alpha) == 8) {
-      return nullptr;
+    if (bytes_per_sample_for_bit_depth(input->get_bits_per_pixel(heif_channel_Alpha)) != 2) {
+      return Error::InternalError;
     }
 
     if (input->get_width(heif_channel_Alpha) != input->get_width(heif_channel_G) ||
         input->get_height(heif_channel_Alpha) != input->get_height(heif_channel_G)) {
-      return nullptr;
+      return Error::InternalError;
     }
   }
   int bpp = input->get_bits_per_pixel(heif_channel_R);
-  if (bpp <= 0) return nullptr;
+  if (bpp <= 0) return Error::InternalError;
 
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
 
   outimg->create(width, height, heif_colorspace_RGB,
                  output_has_alpha ? heif_chroma_interleaved_RRGGBBAA_BE : heif_chroma_interleaved_RRGGBB_BE);
-  if (!outimg->add_plane(heif_channel_interleaved, width, height, bpp)) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_interleaved, width, height, bpp, limits)) {
+    return err;
   }
 
   const uint16_t* in_r, * in_g, * in_b, * in_a = nullptr;
-  int in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
+  size_t in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
 
   uint8_t* out_p;
-  int out_p_stride = 0;
+  size_t out_p_stride = 0;
 
-  in_r = (uint16_t*) input->get_plane(heif_channel_R, &in_r_stride);
-  in_g = (uint16_t*) input->get_plane(heif_channel_G, &in_g_stride);
-  in_b = (uint16_t*) input->get_plane(heif_channel_B, &in_b_stride);
-  out_p = outimg->get_plane(heif_channel_interleaved, &out_p_stride);
+  in_r = (uint16_t*) input->get_channel_memory(heif_channel_R, &in_r_stride);
+  in_g = (uint16_t*) input->get_channel_memory(heif_channel_G, &in_g_stride);
+  in_b = (uint16_t*) input->get_channel_memory(heif_channel_B, &in_b_stride);
+  out_p = outimg->get_channel_memory(heif_channel_interleaved, &out_p_stride);
 
   if (input_has_alpha) {
-    in_a = (uint16_t*) input->get_plane(heif_channel_Alpha, &in_a_stride);
+    in_a = (uint16_t*) input->get_channel_memory(heif_channel_Alpha, &in_a_stride);
+    assert(in_a != nullptr);
+
+    // should never happen, but makes clang-tidy happy
+    if (in_a == nullptr) {
+      return Error::InternalError;
+    }
   }
 
   in_r_stride /= 2;
@@ -247,8 +282,8 @@ Op_RGB_HDR_to_RRGGBBaa_BE::convert_colorspace(const std::shared_ptr<const HeifPi
 
   const int pixelsize = (output_has_alpha ? 8 : 6);
 
-  int x, y;
-  uint16_t alpha_max = static_cast<uint16_t>((1 << bpp) - 1);
+  uint32_t x, y;
+  auto alpha_max = static_cast<uint16_t>((1 << bpp) - 1);
   for (y = 0; y < height; y++) {
     for (x = 0; x < width; x++) {
       uint16_t r = in_r[x + y * in_r_stride];
@@ -275,13 +310,30 @@ Op_RGB_HDR_to_RRGGBBaa_BE::convert_colorspace(const std::shared_ptr<const HeifPi
 std::vector<ColorStateWithCost>
 Op_RGB_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
                                               const ColorState& target_state,
-                                              const heif_color_conversion_options& options) const
+                                              const heif_color_conversion_options& options,
+                                              const heif_color_conversion_options_ext& options_ext) const
 {
   // Note: no input alpha channel required. It will be filled up with 0xFF.
 
+  // DISABLED for the moment. This operator targets the RRGGBB(AA)_BE interleaved
+  // container, whose samples are 16 bits per channel, yet it only accepts 8-bit
+  // planar RGB input (checked below) and then allocates the interleaved output
+  // plane at 8 bits per channel. That combination (RRGGBB(AA)_BE with 8 bits per
+  // channel) is not valid and is now rejected by HeifPixelImage::add_channel(), so
+  // the operator always failed at runtime before writing anything. Offer no
+  // conversion state so the pipeline never selects it; the 8-bit RGB -> 16-bit
+  // RRGGBB_BE route is handled via Op_to_hdr_planes + Op_RGB_HDR_to_RRGGBBaa_BE
+  // instead. Re-enable once this operator widens the output bit depth before the
+  // add_channel() call.
+  return {};
+
   if (input_state.colorspace != heif_colorspace_RGB ||
       input_state.chroma != heif_chroma_444 ||
-      input_state.bits_per_pixel != 8) {
+      input_state.bits_per_pixel_R != 8) {
+    return {};
+  }
+
+  if (input_state.has_alpha() && input_state.bits_per_pixel_alpha != input_state.bits_per_pixel_R) {
     return {};
   }
 
@@ -291,13 +343,13 @@ Op_RGB_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
 
   // --- convert to RRGGBB_BE
 
-  if (input_state.has_alpha == false) {
+  if (!input_state.has_alpha()) {
     output_state.colorspace = heif_colorspace_RGB;
     output_state.chroma = heif_chroma_interleaved_RRGGBB_BE;
-    output_state.has_alpha = false;
-    output_state.bits_per_pixel = input_state.bits_per_pixel;
+    output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+    output_state.bits_per_pixel_alpha = 0;
 
-    states.push_back({output_state, SpeedCosts_Unoptimized});
+    states.emplace_back(output_state, SpeedCosts_Unoptimized);
   }
 
 
@@ -305,67 +357,68 @@ Op_RGB_to_RRGGBBaa_BE::state_after_conversion(const ColorState& input_state,
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_interleaved_RRGGBBAA_BE;
-  output_state.has_alpha = true;
-  output_state.bits_per_pixel = input_state.bits_per_pixel;
+  output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+  output_state.bits_per_pixel_alpha = input_state.bits_per_pixel_R;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
-
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RGB_to_RRGGBBaa_BE::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                           const ColorState& input_state,
                                           const ColorState& target_state,
-                                          const heif_color_conversion_options& options) const
+                                          const heif_color_conversion_options& options,
+                                          const heif_color_conversion_options_ext& options_ext,
+                                          const heif_security_limits* limits) const
 {
   if (input->get_bits_per_pixel(heif_channel_R) != 8 ||
       input->get_bits_per_pixel(heif_channel_G) != 8 ||
       input->get_bits_per_pixel(heif_channel_B) != 8) {
-    return nullptr;
+    return Error::InternalError;
   }
 
   //int bpp = input->get_bits_per_pixel(heif_channel_R);
 
   bool input_has_alpha = input->has_channel(heif_channel_Alpha);
-  bool output_has_alpha = input_has_alpha || target_state.has_alpha;
+  bool output_has_alpha = input_has_alpha || target_state.has_alpha();
 
   if (input_has_alpha && input->get_bits_per_pixel(heif_channel_Alpha) != 8) {
-    return nullptr;
+    return Error::InternalError;
   }
 
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
 
   outimg->create(width, height, heif_colorspace_RGB,
                  output_has_alpha ? heif_chroma_interleaved_RRGGBBAA_BE : heif_chroma_interleaved_RRGGBB_BE);
 
-  if (!outimg->add_plane(heif_channel_interleaved, width, height, input->get_bits_per_pixel(heif_channel_R))) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_interleaved, width, height, input->get_bits_per_pixel(heif_channel_R), limits)) {
+    return err;
   }
 
   const uint8_t* in_r, * in_g, * in_b, * in_a = nullptr;
-  int in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
+  size_t in_r_stride = 0, in_g_stride = 0, in_b_stride = 0, in_a_stride = 0;
 
   uint8_t* out_p;
-  int out_p_stride = 0;
+  size_t out_p_stride = 0;
 
-  in_r = input->get_plane(heif_channel_R, &in_r_stride);
-  in_g = input->get_plane(heif_channel_G, &in_g_stride);
-  in_b = input->get_plane(heif_channel_B, &in_b_stride);
-  out_p = outimg->get_plane(heif_channel_interleaved, &out_p_stride);
+  in_r = input->get_channel_memory(heif_channel_R, &in_r_stride);
+  in_g = input->get_channel_memory(heif_channel_G, &in_g_stride);
+  in_b = input->get_channel_memory(heif_channel_B, &in_b_stride);
+  out_p = outimg->get_channel_memory(heif_channel_interleaved, &out_p_stride);
 
   if (input_has_alpha) {
-    in_a = input->get_plane(heif_channel_Alpha, &in_a_stride);
+    in_a = input->get_channel_memory(heif_channel_Alpha, &in_a_stride);
   }
 
   const int pixelsize = (output_has_alpha ? 8 : 6);
 
-  int x, y;
+  uint32_t x, y;
   for (y = 0; y < height; y++) {
 
     if (input_has_alpha) {
@@ -404,14 +457,20 @@ Op_RGB_to_RRGGBBaa_BE::convert_colorspace(const std::shared_ptr<const HeifPixelI
 std::vector<ColorStateWithCost>
 Op_RRGGBBaa_BE_to_RGB_HDR::state_after_conversion(const ColorState& input_state,
                                                   const ColorState& target_state,
-                                                  const heif_color_conversion_options& options) const
+                                                  const heif_color_conversion_options& options,
+                                                  const heif_color_conversion_options_ext& options_ext) const
 {
   // Note: no input alpha channel required. It will be filled up with 0xFF.
 
   if (input_state.colorspace != heif_colorspace_RGB ||
       (input_state.chroma != heif_chroma_interleaved_RRGGBB_BE &&
        input_state.chroma != heif_chroma_interleaved_RRGGBBAA_BE) ||
-      input_state.bits_per_pixel == 8) {
+      input_state.bits_per_pixel_R <= 8) {
+    return {};
+  }
+
+  // Interleaved RRGGBB samples are two bytes each.
+  if (!input_state.color_channels_have_bytes_per_sample(2)) {
     return {};
   }
 
@@ -423,61 +482,62 @@ Op_RRGGBBaa_BE_to_RGB_HDR::state_after_conversion(const ColorState& input_state,
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_444;
-  output_state.has_alpha = target_state.has_alpha;
-  output_state.bits_per_pixel = input_state.bits_per_pixel;
+  output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+  output_state.bits_per_pixel_alpha = target_state.has_alpha() ? input_state.bits_per_pixel_R : 0;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
-
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RRGGBBaa_BE_to_RGB_HDR::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                               const ColorState& input_state,
                                               const ColorState& target_state,
-                                              const heif_color_conversion_options& options) const
+                                              const heif_color_conversion_options& options,
+                                              const heif_color_conversion_options_ext& options_ext,
+                                              const heif_security_limits* limits) const
 {
   bool has_alpha = (input->get_chroma_format() == heif_chroma_interleaved_RRGGBBAA_LE ||
                     input->get_chroma_format() == heif_chroma_interleaved_RRGGBBAA_BE);
-  bool want_alpha = target_state.has_alpha;
+  bool want_alpha = target_state.has_alpha();
 
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
   int bpp = input->get_bits_per_pixel(heif_channel_interleaved);
 
   outimg->create(width, height, heif_colorspace_RGB, heif_chroma_444);
 
-  if (!outimg->add_plane(heif_channel_R, width, height, bpp) ||
-      !outimg->add_plane(heif_channel_G, width, height, bpp) ||
-      !outimg->add_plane(heif_channel_B, width, height, bpp)) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_R, width, height, bpp, limits) ||
+                 outimg->add_channel(heif_channel_G, width, height, bpp, limits) ||
+                 outimg->add_channel(heif_channel_B, width, height, bpp, limits)) {
+    return err;
   }
 
   if (want_alpha) {
-    if (!outimg->add_plane(heif_channel_Alpha, width, height, bpp)) {
-      return nullptr;
+    if (auto err = outimg->add_channel(heif_channel_Alpha, width, height, bpp, limits)) {
+      return err;
     }
   }
 
   const uint8_t* in_p;
-  int in_p_stride = 0;
+  size_t in_p_stride = 0;
   int in_pix_size = has_alpha ? 8 : 6;
 
   uint16_t* out_r, * out_g, * out_b, * out_a = nullptr;
-  int out_r_stride = 0, out_g_stride = 0, out_b_stride = 0, out_a_stride = 0;
+  size_t out_r_stride = 0, out_g_stride = 0, out_b_stride = 0, out_a_stride = 0;
 
-  in_p = input->get_plane(heif_channel_interleaved, &in_p_stride);
+  in_p = input->get_channel_memory(heif_channel_interleaved, &in_p_stride);
 
-  out_r = (uint16_t*) outimg->get_plane(heif_channel_R, &out_r_stride);
-  out_g = (uint16_t*) outimg->get_plane(heif_channel_G, &out_g_stride);
-  out_b = (uint16_t*) outimg->get_plane(heif_channel_B, &out_b_stride);
+  out_r = (uint16_t*) outimg->get_channel_memory(heif_channel_R, &out_r_stride);
+  out_g = (uint16_t*) outimg->get_channel_memory(heif_channel_G, &out_g_stride);
+  out_b = (uint16_t*) outimg->get_channel_memory(heif_channel_B, &out_b_stride);
 
   if (want_alpha) {
-    out_a = (uint16_t*) outimg->get_plane(heif_channel_Alpha, &out_a_stride);
+    out_a = (uint16_t*) outimg->get_channel_memory(heif_channel_Alpha, &out_a_stride);
   }
 
   out_r_stride /= 2;
@@ -485,8 +545,8 @@ Op_RRGGBBaa_BE_to_RGB_HDR::convert_colorspace(const std::shared_ptr<const HeifPi
   out_b_stride /= 2;
   out_a_stride /= 2;
 
-  uint16_t alpha_max = static_cast<uint16_t>((1 << bpp) - 1);
-  int x, y;
+  auto alpha_max = static_cast<uint16_t>((1 << bpp) - 1);
+  uint32_t x, y;
   for (y = 0; y < height; y++) {
 
     for (x = 0; x < width; x++) {
@@ -517,15 +577,16 @@ Op_RRGGBBaa_BE_to_RGB_HDR::convert_colorspace(const std::shared_ptr<const HeifPi
 
 std::vector<ColorStateWithCost>
 Op_RGB24_32_to_RGB::state_after_conversion(const ColorState& input_state,
-                                                  const ColorState& target_state,
-                                                  const heif_color_conversion_options& options) const
+                                           const ColorState& target_state,
+                                           const heif_color_conversion_options& options,
+                                           const heif_color_conversion_options_ext& options_ext) const
 {
   // Note: no input alpha channel required. It will be filled up with 0xFF.
 
   if (input_state.colorspace != heif_colorspace_RGB ||
       (input_state.chroma != heif_chroma_interleaved_RGB &&
        input_state.chroma != heif_chroma_interleaved_RGBA) ||
-      input_state.bits_per_pixel != 8) {
+      input_state.bits_per_pixel_R != 8) {
     return {};
   }
 
@@ -537,61 +598,63 @@ Op_RGB24_32_to_RGB::state_after_conversion(const ColorState& input_state,
 
   output_state.colorspace = heif_colorspace_RGB;
   output_state.chroma = heif_chroma_444;
-  output_state.has_alpha = target_state.has_alpha;
-  output_state.bits_per_pixel = input_state.bits_per_pixel;
+  output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+  output_state.bits_per_pixel_alpha = target_state.has_alpha() ? input_state.bits_per_pixel_R : 0;
 
-  states.push_back({output_state, SpeedCosts_Unoptimized});
+  states.emplace_back(output_state, SpeedCosts_Unoptimized);
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RGB24_32_to_RGB::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                        const ColorState& input_state,
-                                              const ColorState& target_state,
-                                              const heif_color_conversion_options& options) const
+                                       const ColorState& target_state,
+                                       const heif_color_conversion_options& options,
+                                       const heif_color_conversion_options_ext& options_ext,
+                                       const heif_security_limits* limits) const
 {
   bool has_alpha = input->get_chroma_format() == heif_chroma_interleaved_RGBA;
-  bool want_alpha = target_state.has_alpha;
+  bool want_alpha = target_state.has_alpha();
 
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
 
   outimg->create(width, height, heif_colorspace_RGB, heif_chroma_444);
 
-  if (!outimg->add_plane(heif_channel_R, width, height, 8) ||
-      !outimg->add_plane(heif_channel_G, width, height, 8) ||
-      !outimg->add_plane(heif_channel_B, width, height, 8)) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_R, width, height, 8, limits) ||
+                 outimg->add_channel(heif_channel_G, width, height, 8, limits) ||
+                 outimg->add_channel(heif_channel_B, width, height, 8, limits)) {
+    return err;
   }
 
   if (want_alpha) {
-    if (!outimg->add_plane(heif_channel_Alpha, width, height, 8)) {
-      return nullptr;
+    if (auto err = outimg->add_channel(heif_channel_Alpha, width, height, 8, limits)) {
+      return err;
     }
   }
 
   const uint8_t* in_p;
-  int in_p_stride = 0;
+  size_t in_p_stride = 0;
   int in_pix_size = has_alpha ? 4 : 3;
 
   uint8_t* out_r, * out_g, * out_b, * out_a = nullptr;
-  int out_r_stride = 0, out_g_stride = 0, out_b_stride = 0, out_a_stride = 0;
+  size_t out_r_stride = 0, out_g_stride = 0, out_b_stride = 0, out_a_stride = 0;
 
-  in_p = input->get_plane(heif_channel_interleaved, &in_p_stride);
+  in_p = input->get_channel_memory(heif_channel_interleaved, &in_p_stride);
 
-  out_r = outimg->get_plane(heif_channel_R, &out_r_stride);
-  out_g = outimg->get_plane(heif_channel_G, &out_g_stride);
-  out_b = outimg->get_plane(heif_channel_B, &out_b_stride);
+  out_r = outimg->get_channel_memory(heif_channel_R, &out_r_stride);
+  out_g = outimg->get_channel_memory(heif_channel_G, &out_g_stride);
+  out_b = outimg->get_channel_memory(heif_channel_B, &out_b_stride);
 
   if (want_alpha) {
-    out_a = outimg->get_plane(heif_channel_Alpha, &out_a_stride);
+    out_a = outimg->get_channel_memory(heif_channel_Alpha, &out_a_stride);
   }
 
-  int x, y;
+  uint32_t x, y;
   for (y = 0; y < height; y++) {
 
     for (x = 0; x < width; x++) {
@@ -613,7 +676,8 @@ Op_RGB24_32_to_RGB::convert_colorspace(const std::shared_ptr<const HeifPixelImag
 std::vector<ColorStateWithCost>
 Op_RRGGBBaa_swap_endianness::state_after_conversion(const ColorState& input_state,
                                                     const ColorState& target_state,
-                                                    const heif_color_conversion_options& options) const
+                                                    const heif_color_conversion_options& options,
+                                                    const heif_color_conversion_options_ext& options_ext) const
 {
   // Note: no input alpha channel required. It will be filled up with 0xFF.
 
@@ -622,6 +686,12 @@ Op_RRGGBBaa_swap_endianness::state_after_conversion(const ColorState& input_stat
        input_state.chroma != heif_chroma_interleaved_RRGGBB_BE &&
        input_state.chroma != heif_chroma_interleaved_RRGGBBAA_LE &&
        input_state.chroma != heif_chroma_interleaved_RRGGBBAA_BE)) {
+    return {};
+  }
+
+  // Swaps the two bytes of each component, which is only meaningful for components
+  // that are stored in 16 bits.
+  if (!input_state.color_channels_have_bytes_per_sample(2)) {
     return {};
   }
 
@@ -642,10 +712,10 @@ Op_RRGGBBaa_swap_endianness::state_after_conversion(const ColorState& input_stat
       output_state.chroma = heif_chroma_interleaved_RRGGBB_LE;
     }
 
-    output_state.has_alpha = false;
-    output_state.bits_per_pixel = input_state.bits_per_pixel;
+    output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+    output_state.bits_per_pixel_alpha = 0;
 
-    states.push_back({output_state, SpeedCosts_Unoptimized});
+    states.emplace_back(output_state, SpeedCosts_Unoptimized);
   }
 
 
@@ -662,27 +732,28 @@ Op_RRGGBBaa_swap_endianness::state_after_conversion(const ColorState& input_stat
       output_state.chroma = heif_chroma_interleaved_RRGGBBAA_LE;
     }
 
-    output_state.has_alpha = true;
-    output_state.bits_per_pixel = input_state.bits_per_pixel;
+    output_state.set_color_bits_per_pixel(input_state.bits_per_pixel_R);
+    output_state.bits_per_pixel_alpha = input_state.bits_per_pixel_alpha;
 
-    states.push_back({output_state, SpeedCosts_Unoptimized});
+    states.emplace_back(output_state, SpeedCosts_Unoptimized);
   }
-
 
   return states;
 }
 
 
-std::shared_ptr<HeifPixelImage>
+Result<std::shared_ptr<HeifPixelImage>>
 Op_RRGGBBaa_swap_endianness::convert_colorspace(const std::shared_ptr<const HeifPixelImage>& input,
                                                 const ColorState& input_state,
                                                 const ColorState& target_state,
-                                                const heif_color_conversion_options& options) const
+                                                const heif_color_conversion_options& options,
+                                                const heif_color_conversion_options_ext& options_ext,
+                                                const heif_security_limits* limits) const
 {
   auto outimg = std::make_shared<HeifPixelImage>();
 
-  int width = input->get_width();
-  int height = input->get_height();
+  uint32_t width = input->get_width();
+  uint32_t height = input->get_height();
 
   switch (input->get_chroma_format()) {
     case heif_chroma_interleaved_RRGGBB_LE:
@@ -698,26 +769,26 @@ Op_RRGGBBaa_swap_endianness::convert_colorspace(const std::shared_ptr<const Heif
       outimg->create(width, height, heif_colorspace_RGB, heif_chroma_interleaved_RRGGBBAA_LE);
       break;
     default:
-      return nullptr;
+      return Error::InternalError;
   }
 
-  if (!outimg->add_plane(heif_channel_interleaved, width, height,
-                         input->get_bits_per_pixel(heif_channel_interleaved))) {
-    return nullptr;
+  if (auto err = outimg->add_channel(heif_channel_interleaved, width, height,
+                                   input->get_bits_per_pixel(heif_channel_interleaved), limits)) {
+    return err;
   }
 
   const uint8_t* in_p = nullptr;
-  int in_p_stride = 0;
+  size_t in_p_stride = 0;
 
   uint8_t* out_p;
-  int out_p_stride = 0;
+  size_t out_p_stride = 0;
 
-  in_p = input->get_plane(heif_channel_interleaved, &in_p_stride);
-  out_p = outimg->get_plane(heif_channel_interleaved, &out_p_stride);
+  in_p = input->get_channel_memory(heif_channel_interleaved, &in_p_stride);
+  out_p = outimg->get_channel_memory(heif_channel_interleaved, &out_p_stride);
 
-  int n_bytes = std::min(in_p_stride, out_p_stride);
+  size_t n_bytes = std::min(in_p_stride, out_p_stride);
 
-  int x, y;
+  uint32_t x, y;
   for (y = 0; y < height; y++) {
     for (x = 0; x < n_bytes; x += 2) {
       out_p[y * out_p_stride + x + 0] = in_p[y * in_p_stride + x + 1];
@@ -727,5 +798,3 @@ Op_RRGGBBaa_swap_endianness::convert_colorspace(const std::shared_ptr<const Heif
 
   return outimg;
 }
-
-
