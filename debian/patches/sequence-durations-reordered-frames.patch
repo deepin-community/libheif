@@ -1,0 +1,96 @@
+Description: Use the decoded sample index for sequence frame durations
+ Track_Visual::decode_next_image_sample() looked up the duration of a decoded
+ frame by the output position in decoding order. With frame reordering
+ (HEVC B-frames from x265 with an unrestricted GOP structure), frames are
+ output in presentation order, so the durations were assigned to the wrong
+ frames, e.g. {100, 400, 250} instead of {100, 250, 400}. This makes the
+ sequence_vfr_durations test fail with the FFmpeg decoder whenever x265
+ decides to emit a B-frame.
+ .
+ The decoder plugins already pass the sample index through as per-frame user
+ data (FFmpeg via the packet pts), and it is already used for the TAI
+ timestamp and content-ID lookups. Use it for the duration as well and fall
+ back to the output position if a plugin does not report it.
+ .
+ The WebCodecs plugin discarded the user data and always reported 0, which
+ would assign the duration of sample 0 to every frame. It decodes only the
+ last pushed sample, so keep that sample's user data and report it.
+Author: Joachim Bauch <fancycode@debian.org>
+Forwarded: https://github.com/strukturag/libheif/pull/1966
+Last-Update: 2026-11-13
+---
+--- a/libheif/sequences/track_visual.cc
++++ b/libheif/sequences/track_visual.cc
+@@ -20,6 +20,7 @@
+
+ #include "track_visual.h"
+
++#include <cstdint>
+ #include <memory>
+ #include <utility>
+ #include "codecs/decoder.h"
+@@ -312,6 +313,8 @@ Result<std::shared_ptr<HeifPixelImage> >
+       // or finishing input. The next sample may belong to another decoder.
+       const bool end_of_input = m_next_sample_to_be_decoded >= num_output_samples;
+       const bool switching_decoder = decoder != m_active_decoder;
++      // Plugins that do not report per-frame user data leave this sentinel untouched.
++      decoded_sample_idx = UINTPTR_MAX;
+       Result<std::shared_ptr<HeifPixelImage> > getFrameResult = m_active_decoder->get_decoded_frame(options,
+                                                                                                     &decoded_sample_idx,
+                                                                                                     m_heif_context->get_security_limits());
+@@ -449,11 +452,17 @@ Result<std::shared_ptr<HeifPixelImage> >
+     image->set_pixel_ratio(h, v);
+   }
+
++  // With frame reordering (e.g. HEVC B-frames), the output position in decoding order does
++  // not match the sample of the decoded frame. Prefer the sample index that the decoder
++  // passed through as user data and fall back to the output position if it is not available.
++  if (decoded_sample_idx >= m_num_samples) {
++    decoded_sample_idx = outputTiming.sampleIdx;
++  }
++
+   if (m_stts) {
+     // 'sample_idx_in_chunk' follows m_next_sample_to_be_decoded, which runs ahead of the output
+-    // by the decoder latency. Look the duration up by the output position instead, like
+-    // Track::get_next_sample_raw_data() does.
+-    image->set_sample_duration(m_stts->get_sample_duration(outputTiming.sampleIdx));
++    // by the decoder latency. Look the duration up by the decoded sample instead.
++    image->set_sample_duration(m_stts->get_sample_duration(static_cast<uint32_t>(decoded_sample_idx)));
+   }
+
+   // --- assign alpha if we have an assigned alpha track
+--- a/libheif/plugins/decoder_webcodecs.cc
++++ b/libheif/plugins/decoder_webcodecs.cc
+@@ -46,6 +46,10 @@ struct NALUnit {
+ struct webcodecs_decoder
+ {
+   std::queue<NALUnit> data_queue;
++
++  // User data of the last pushed sample. Only the last VCL NAL unit is decoded,
++  // so the decoded image always belongs to this sample.
++  uintptr_t user_data = 0;
+ };
+
+ static const char kEmptyString[] = "";
+@@ -883,7 +887,11 @@ static struct heif_error webcodecs_new_d
+
+ static struct heif_error webcodecs_push_data2(void* decoder_raw, const void* data, size_t size, uintptr_t user_data)
+ {
+-  return webcodecs_push_data(decoder_raw, data, size);
++  heif_error err = webcodecs_push_data(decoder_raw, data, size);
++  if (err.code == heif_error_Ok) {
++    ((struct webcodecs_decoder*) decoder_raw)->user_data = user_data;
++  }
++  return err;
+ }
+
+
+@@ -907,7 +915,7 @@ static struct heif_error webcodecs_decod
+                                                       const heif_security_limits* limits)
+ {
+   if (out_user_data) {
+-    *out_user_data = 0;
++    *out_user_data = ((struct webcodecs_decoder*) decoder_raw)->user_data;
+   }
+   return webcodecs_decode_image_with_limits(decoder_raw, out_img, limits);
+ }

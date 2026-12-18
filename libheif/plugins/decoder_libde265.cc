@@ -20,12 +20,12 @@
 
 #include "libheif/heif.h"
 #include "libheif/heif_plugin.h"
-//#include "libheif/heif_colorconversion.h"
-//#include "libheif/heif_api_structs.h"
 #include "decoder_libde265.h"
-#include <assert.h>
+#include <cassert>
 #include <memory>
 #include <cstring>
+#include <limits>
+#include <string>
 
 #include <libde265/de265.h>
 
@@ -35,6 +35,7 @@ struct libde265_decoder
 {
   de265_decoder_context* ctx;
   bool strict_decoding = false;
+  std::string error_message;
 };
 
 static const char kEmptyString[] = "";
@@ -45,7 +46,7 @@ static const int LIBDE265_PLUGIN_PRIORITY = 100;
 #define MAX_PLUGIN_NAME_LENGTH 80
 
 static char plugin_name[MAX_PLUGIN_NAME_LENGTH];
-
+static constexpr char version_prefix[] = ", version ";
 
 static const char* libde265_plugin_name()
 {
@@ -53,8 +54,8 @@ static const char* libde265_plugin_name()
 
   const char* libde265_version = de265_get_version();
 
-  if (strlen(libde265_version) + 10 < MAX_PLUGIN_NAME_LENGTH) {
-    strcat(plugin_name, ", version ");
+  if (strlen(plugin_name) + strlen(libde265_version) + (sizeof(version_prefix) - 1) < MAX_PLUGIN_NAME_LENGTH) {
+    strcat(plugin_name, version_prefix);
     strcat(plugin_name, libde265_version);
   }
 
@@ -74,7 +75,7 @@ static void libde265_deinit_plugin()
 }
 
 
-static int libde265_does_support_format(enum heif_compression_format format)
+static int libde265_does_support_format(heif_compression_format format)
 {
   if (format == heif_compression_HEVC) {
     return LIBDE265_PLUGIN_PRIORITY;
@@ -85,9 +86,18 @@ static int libde265_does_support_format(enum heif_compression_format format)
 }
 
 
-static struct heif_error convert_libde265_image_to_heif_image(struct libde265_decoder* decoder,
-                                                              const struct de265_image* de265img,
-                                                              struct heif_image** image)
+[[maybe_unused]]
+static int libde265_does_support_format2(const heif_decoder_plugin_compressed_format_description* format)
+{
+  return libde265_does_support_format(format->format);
+}
+
+
+
+static heif_error convert_libde265_image_to_heif_image(libde265_decoder* decoder,
+                                                       const de265_image* de265img,
+                                                       heif_image** image,
+                                                       const heif_security_limits* limits)
 {
   bool is_mono = (de265_get_chroma_format(de265img) == de265_chroma_mono);
 
@@ -136,19 +146,23 @@ static struct heif_error convert_libde265_image_to_heif_image(struct libde265_de
       return err;
     }
 
-    err = heif_image_add_plane(*image, channel2plane[c], w,h, bpp);
+    err = heif_image_add_plane_safe(*image, channel2plane[c], w,h, bpp, limits);
     if (err.code) {
+      // copy error message to decoder object because heif_image will be released
+      decoder->error_message = err.message;
+      err.message = decoder->error_message.c_str();
+
       heif_image_release(*image);
       return err;
     }
 
-    int dst_stride;
-    uint8_t* dst_mem = heif_image_get_plane(*image, channel2plane[c], &dst_stride);
+    size_t dst_stride;
+    uint8_t* dst_mem = heif_image_get_plane2(*image, channel2plane[c], &dst_stride);
 
     int bytes_per_pixel = (bpp + 7) / 8;
 
     for (int y = 0; y < h; y++) {
-      memcpy(dst_mem + y * dst_stride, data + y * stride, w * bytes_per_pixel);
+      memcpy(dst_mem + y * dst_stride, data + static_cast<size_t>(y) * stride, static_cast<size_t>(w) * bytes_per_pixel);
     }
   }
 
@@ -157,28 +171,75 @@ static struct heif_error convert_libde265_image_to_heif_image(struct libde265_de
 }
 
 
-static struct heif_error libde265_new_decoder(void** dec)
+
+// Create a new decoder context for decoding an image
+heif_error libde265_new_decoder2(void** dec, const heif_decoder_plugin_options* options)
 {
-  struct libde265_decoder* decoder = new libde265_decoder();
-  struct heif_error err = {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
+  libde265_decoder* decoder = new libde265_decoder();
+  heif_error err = {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
 
   decoder->ctx = de265_new_decoder();
+
+#if LIBDE265_NUMERIC_VERSION >= 0x01010000
+  // Pass libheif's max_image_size_pixels through to libde265 so the decoder
+  // rejects bitstreams whose SPS declares an image far larger than what the
+  // surrounding HEIF file claims. libheif tightens this limit per-decode to
+  // ispe + one coding-unit margin (see tighten_image_size_limit_for_ispe),
+  // so the padding margin is already baked into the value we see here.
+  {
+    const heif_security_limits* limits = options->limits ? options->limits : heif_get_global_security_limits();
+    de265_security_limits* de265_limits = de265_get_security_limits(decoder->ctx);
+    if (limits->max_image_size_pixels > std::numeric_limits<uint32_t>::max()) {
+      de265_limits->max_image_size_pixels = 0;
+    }
+    else {
+      de265_limits->max_image_size_pixels = static_cast<uint32_t>(limits->max_image_size_pixels);
+    }
+
+    // libde265 rejects NAL units larger than 16 MiB by default. libheif has already
+    // read the whole item into memory under max_memory_block_size, so use that
+    // limit for the NAL size too. Otherwise, large images (e.g. lossless) that
+    // libheif can write could not be decoded, even with the limits disabled.
+    if (limits->max_memory_block_size > std::numeric_limits<uint32_t>::max()) {
+      de265_limits->max_NAL_size_bytes = 0;
+    }
+    else {
+      de265_limits->max_NAL_size_bytes = static_cast<uint32_t>(limits->max_memory_block_size);
+    }
+  }
+#endif
+
 #if defined(__EMSCRIPTEN__)
   // Speed up decoding from JavaScript.
   de265_set_parameter_bool(decoder->ctx, DE265_DECODER_PARAM_DISABLE_DEBLOCKING, 1);
   de265_set_parameter_bool(decoder->ctx, DE265_DECODER_PARAM_DISABLE_SAO, 1);
 #else
+  int nThreads = (options->num_threads ? options->num_threads : 1);
+
   // Worker threads are not supported when running on Emscripten.
-  de265_start_worker_threads(decoder->ctx, 1);
+  de265_start_worker_threads(decoder->ctx, nThreads);
 #endif
+
+  decoder->strict_decoding = options->strict_decoding;
 
   *dec = decoder;
   return err;
 }
 
+
+static heif_error libde265_new_decoder(void** dec)
+{
+  heif_decoder_plugin_options options{};
+  options.format = heif_compression_HEVC;
+  options.num_threads = 0;
+  options.strict_decoding = false;
+
+  return libde265_new_decoder2(dec, &options);
+}
+
 static void libde265_free_decoder(void* decoder_raw)
 {
-  struct libde265_decoder* decoder = (struct libde265_decoder*) decoder_raw;
+  libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
 
   de265_error err = de265_free_decoder(decoder->ctx);
   (void) err;
@@ -189,7 +250,7 @@ static void libde265_free_decoder(void* decoder_raw)
 
 void libde265_set_strict_decoding(void* decoder_raw, int flag)
 {
-  struct libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
+  libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
 
   decoder->strict_decoding = flag;
 }
@@ -197,19 +258,18 @@ void libde265_set_strict_decoding(void* decoder_raw, int flag)
 
 #if LIBDE265_NUMERIC_VERSION >= 0x02000000
 
-static struct heif_error libde265_v2_push_data(void* decoder_raw, const void* data, size_t size)
+static heif_error libde265_v2_push_data(void* decoder_raw, const void* data, size_t size)
 {
-  struct libde265_decoder* decoder = (struct libde265_decoder*)decoder_raw;
+  libde265_decoder* decoder = (libde265_decoder*)decoder_raw;
 
   const uint8_t* cdata = (const uint8_t*)data;
 
   size_t ptr=0;
   while (ptr < size) {
     if (4 > size - ptr) {
-      struct heif_error err = { heif_error_Decoder_plugin_error,
-                                heif_suberror_End_of_data,
-                                kEmptyString };
-      return err;
+      return { heif_error_Decoder_plugin_error,
+               heif_suberror_End_of_data,
+               kEmptyString };
     }
 
     // TODO: the size of the NAL unit length variable is defined in the hvcC header.
@@ -221,10 +281,9 @@ static struct heif_error libde265_v2_push_data(void* decoder_raw, const void* da
       //sstr << "NAL size (" << size32 << ") exceeds available data in file ("
       //<< data_bytes_left_to_read << ")";
 
-      struct heif_error err = { heif_error_Decoder_plugin_error,
-                                heif_suberror_End_of_data,
-                                kEmptyString };
-      return err;
+      return { heif_error_Decoder_plugin_error,
+               heif_suberror_End_of_data,
+               kEmptyString };
     }
 
     de265_push_NAL(decoder->ctx, cdata+ptr, nal_size, 0, nullptr);
@@ -232,15 +291,15 @@ static struct heif_error libde265_v2_push_data(void* decoder_raw, const void* da
   }
 
 
-  struct heif_error err = { heif_error_Ok, heif_suberror_Unspecified, kSuccess };
-  return err;
+  return { heif_error_Ok, heif_suberror_Unspecified, kSuccess };
 }
 
 
-static struct heif_error libde265_v2_decode_image(void* decoder_raw,
-                                                  struct heif_image** out_img)
+static heif_error libde265_v2_decode_next_image(void* decoder_raw,
+                                                heif_image** out_img,
+                                                const heif_security_limits* limits)
 {
-  struct libde265_decoder* decoder = (struct libde265_decoder*)decoder_raw;
+  libde265_decoder* decoder = (libde265_decoder*)decoder_raw;
 
   de265_push_end_of_stream(decoder->ctx);
 
@@ -252,64 +311,116 @@ static struct heif_error libde265_v2_decode_image(void* decoder_raw,
   if (action==de265_action_get_image) {
     const de265_image* img = de265_get_next_picture(decoder->ctx);
     if (img) {
-      struct heif_error err = convert_libde265_image_to_heif_image(decoder, img,
-                                                                   out_img);
+      heif_error err = convert_libde265_image_to_heif_image(decoder, img,
+                                                                   out_img, limits);
       de265_release_picture(img);
 
       return err;
     }
   }
 
-  struct heif_error err = { heif_error_Decoder_plugin_error, heif_suberror_Unspecified, kEmptyString };
-  return err;
+  return { heif_error_Decoder_plugin_error, heif_suberror_Unspecified, kEmptyString };
 }
 
+static heif_error libde265_v2_decode_image(void* decoder_raw,
+                                           heif_image** out_img)
+{
+  auto* limits = heif_get_global_security_limits();
+  return libde265_v2_decode_next_image(decoder_raw, out_img, limits);
+}
 #else
 
-static struct heif_error libde265_v1_push_data(void* decoder_raw, const void* data, size_t size)
+static heif_error libde265_v1_push_data2(void* decoder_raw, const void* data, size_t size, uintptr_t user_data)
 {
-  struct libde265_decoder* decoder = (struct libde265_decoder*) decoder_raw;
+  libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
 
   const uint8_t* cdata = (const uint8_t*) data;
 
   size_t ptr = 0;
   while (ptr < size) {
     if (4 > size - ptr) {
-      struct heif_error err = {heif_error_Decoder_plugin_error,
-                               heif_suberror_End_of_data,
-                               kEmptyString};
-      return err;
+      return {
+        heif_error_Decoder_plugin_error,
+        heif_suberror_End_of_data,
+        kEmptyString
+      };
     }
 
     uint32_t nal_size = static_cast<uint32_t>((cdata[ptr] << 24) | (cdata[ptr + 1] << 16) | (cdata[ptr + 2] << 8) | (cdata[ptr + 3]));
     ptr += 4;
 
     if (nal_size > size - ptr) {
-      struct heif_error err = {heif_error_Decoder_plugin_error,
-                               heif_suberror_End_of_data,
-                               kEmptyString};
-      return err;
+      return {
+        heif_error_Decoder_plugin_error,
+        heif_suberror_End_of_data,
+        kEmptyString
+      };
     }
 
-    de265_push_NAL(decoder->ctx, cdata + ptr, nal_size, 0, nullptr);
+    // de265_push_NAL() takes the length as 'int'. Larger sizes would turn negative,
+    // which libde265 < 1.1.3 does not reject before copying the data.
+    if (nal_size > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+      return {
+        heif_error_Decoder_plugin_error,
+        heif_suberror_Unspecified,
+        "NAL unit size exceeds 2 GB"
+      };
+    }
+
+#if 0
+    FILE* fh = fopen("data.h265", "a");
+    fputc(0, fh);
+    fputc(0, fh);
+    fputc(1, fh);
+    fwrite(cdata + ptr, nal_size, 1, fh);
+    fclose(fh);
+
+    printf("put nal with size %d %x\n", nal_size, *(cdata+ptr));
+#endif
+
+    // The codec hands this opaque pointer back unchanged; it carries an integer, not an address.
+    de265_error push_err = de265_push_NAL(decoder->ctx, cdata + ptr, nal_size, 0, (void*)user_data); // NOLINT(performance-no-int-to-ptr)
+    if (!de265_isOK(push_err)) {
+      return {
+        heif_error_Decoder_plugin_error,
+        heif_suberror_Unspecified,
+        de265_get_error_text(push_err)
+      };
+    }
+
     ptr += nal_size;
   }
 
-  // TODO(farindk): Set "err" if data could not be pushed
   //de265_push_data(decoder->ctx, data, size, 0, nullptr);
 
-  struct heif_error err = {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
-  return err;
+  return {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
+}
+
+static heif_error libde265_v1_push_data(void* decoder_raw, const void* data, size_t size)
+{
+  return libde265_v1_push_data2(decoder_raw, data, size, 0);
+}
+
+static heif_error libde265_flush_data(void* decoder_raw)
+{
+  libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
+
+  de265_flush_data(decoder->ctx);
+
+  return heif_error_ok;
 }
 
 
-static struct heif_error libde265_v1_decode_image(void* decoder_raw,
-                                                  struct heif_image** out_img)
-{
-  struct libde265_decoder* decoder = (struct libde265_decoder*) decoder_raw;
-  struct heif_error err = {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
 
-  de265_flush_data(decoder->ctx);
+static heif_error libde265_v1_decode_next_image2(void* decoder_raw,
+                                                 heif_image** out_img,
+                                                 uintptr_t* out_user_data,
+                                                 const heif_security_limits* limits)
+{
+  libde265_decoder* decoder = (libde265_decoder*) decoder_raw;
+  heif_error err = {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
+
+  // TODO(251119) : de265_flush_data(decoder->ctx);
 
   // TODO(farindk): Set "err" if no image was decoded.
   int more;
@@ -325,18 +436,23 @@ static struct heif_error libde265_v1_decode_image(void* decoder_raw,
 
     // TODO: read NCLX from h265 bitstream
 
-    const struct de265_image* image = de265_get_next_picture(decoder->ctx);
+    const de265_image* image = de265_get_next_picture(decoder->ctx);
     if (image) {
       // TODO(farindk): Should we return the first image instead?
       if (*out_img) {
         heif_image_release(*out_img);
       }
-      err = convert_libde265_image_to_heif_image(decoder, image, out_img);
+
+      if (out_user_data) {
+        *out_user_data = (uintptr_t)de265_get_image_user_data(image);
+      }
+
+      err = convert_libde265_image_to_heif_image(decoder, image, out_img, limits);
       if (err.code != heif_error_Ok) {
         return err;
       }
 
-      struct heif_color_profile_nclx* nclx = heif_nclx_color_profile_alloc();
+      heif_color_profile_nclx* nclx = heif_nclx_color_profile_alloc();
 #if LIBDE265_NUMERIC_VERSION >= 0x01000700
       HEIF_WARN_OR_FAIL(decoder->strict_decoding, *out_img, heif_nclx_color_profile_set_color_primaries(nclx, static_cast<uint16_t>(de265_get_image_colour_primaries(image))),
                         {
@@ -362,6 +478,7 @@ static struct heif_error libde265_v1_decode_image(void* decoder_raw,
       heif_nclx_color_profile_free(nclx);
 
       de265_release_next_picture(decoder->ctx);
+      return heif_error_ok;
     }
   } while (more);
 
@@ -369,12 +486,26 @@ static struct heif_error libde265_v1_decode_image(void* decoder_raw,
 }
 
 
+static heif_error libde265_v1_decode_next_image(void* decoder_raw,
+                                                heif_image** out_img,
+                                                const heif_security_limits* limits)
+{
+  return libde265_v1_decode_next_image2(decoder_raw, out_img, nullptr, limits);
+}
+
+static heif_error libde265_v1_decode_image(void* decoder_raw,
+                                           heif_image** out_img)
+{
+  auto* limits = heif_get_global_security_limits();
+  return libde265_v1_decode_next_image(decoder_raw, out_img, limits);
+}
+
 #endif
 
 
 #if LIBDE265_NUMERIC_VERSION >= 0x02000000
 
-static const struct heif_decoder_plugin decoder_libde265
+static const heif_decoder_plugin decoder_libde265
 {
   1,
   libde265_plugin_name,
@@ -384,14 +515,17 @@ static const struct heif_decoder_plugin decoder_libde265
   libde265_new_decoder,
   libde265_free_decoder,
   libde265_v2_push_data,
-  libde265_v2_decode_image
+  libde265_v2_decode_image,
+  libde265_set_strict_decoding,
+  "libde265",
+  libde265_v2_decode_next_image
 };
 
 #else
 
-static const struct heif_decoder_plugin decoder_libde265
+static const heif_decoder_plugin decoder_libde265
     {
-        3,
+        5,
         libde265_plugin_name,
         libde265_init_plugin,
         libde265_deinit_plugin,
@@ -401,12 +535,19 @@ static const struct heif_decoder_plugin decoder_libde265
         libde265_v1_push_data,
         libde265_v1_decode_image,
         libde265_set_strict_decoding,
-        "libde265"
+        "libde265",
+        libde265_v1_decode_next_image,
+        /* minimum_required_libheif_version */ LIBHEIF_MAKE_VERSION(1,21,0),
+        libde265_does_support_format2,
+        libde265_new_decoder2,
+        libde265_v1_push_data2,
+        libde265_flush_data,
+        libde265_v1_decode_next_image2
     };
 
 #endif
 
-const struct heif_decoder_plugin* get_decoder_plugin_libde265()
+const heif_decoder_plugin* get_decoder_plugin_libde265()
 {
   return &decoder_libde265;
 }

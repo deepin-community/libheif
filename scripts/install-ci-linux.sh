@@ -22,20 +22,16 @@ set -e
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
-INSTALL_PACKAGES=
+INSTALL_PACKAGES="gdb "
 REMOVE_PACKAGES=
 BUILD_ROOT=$ROOT/..
 UPDATE_APT=
-ADD_LIBHEIF_PPA=
 CURRENT_BRANCH=$TRAVIS_BRANCH
 if [ -z "$CURRENT_BRANCH" ]; then
     CURRENT_BRANCH=${GITHUB_REF##*/}
 fi
 
-if [ "$WITH_LIBDE265" = "1" ]; then
-    echo "Adding PPA strukturag/libde265 ..."
-    sudo add-apt-repository -y ppa:strukturag/libde265
-    UPDATE_APT=1
+if [ "$WITH_LIBDE265" = "1" ] || [ "$WITH_LIBDE265" = "3" ]; then
     INSTALL_PACKAGES="$INSTALL_PACKAGES \
         libde265-dev \
         "
@@ -60,14 +56,12 @@ if [ "$WITH_LIBDE265" = "2" ]; then
 fi
 
 if [ "$WITH_AOM" = "1" ]; then
-    ADD_LIBHEIF_PPA=1
     INSTALL_PACKAGES="$INSTALL_PACKAGES \
         libaom-dev \
         "
 fi
 
 if [ "$WITH_X265" = "1" ]; then
-    ADD_LIBHEIF_PPA=1
     INSTALL_PACKAGES="$INSTALL_PACKAGES \
         libx265-dev \
         "
@@ -75,11 +69,9 @@ fi
 
 if [ "$WITH_DAV1D" = "1" ]; then
     INSTALL_PACKAGES="$INSTALL_PACKAGES \
+        meson \
         nasm \
         ninja-build \
-        python3-pip \
-        python3-setuptools \
-        python3-wheel \
         "
 fi
 
@@ -120,16 +112,14 @@ fi
 
 if [ "$MINGW" == "32" ]; then
     sudo dpkg --add-architecture i386
-    # https://github.com/actions/runner-images/issues/4589
-    sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
     sudo apt-get update
-    sudo apt-get install -y --allow-downgrades libgd3/focal libpcre2-8-0/focal libpcre2-16-0/focal libpcre2-32-0/focal libpcre2-posix2/focal
-    sudo apt-get purge -y libmono* moby* mono* php* libgdiplus libpcre2-posix3 libzip4
     INSTALL_PACKAGES="$INSTALL_PACKAGES \
         binutils-mingw-w64-i686 \
         g++-mingw-w64-i686 \
         gcc-mingw-w64-i686 \
         mingw-w64-i686-dev \
+        libz-mingw-w64-dev \
+        libz-mingw-w64 \
         wine-stable \
         wine32 \
         "
@@ -139,14 +129,10 @@ elif [ "$MINGW" == "64" ]; then
         g++-mingw-w64-x86-64 \
         gcc-mingw-w64-x86-64 \
         mingw-w64-x86-64-dev \
+        libz-mingw-w64-dev \
+        libz-mingw-w64 \
         wine-stable \
         "
-fi
-
-if [ ! -z "$ADD_LIBHEIF_PPA" ]; then
-    echo "Adding PPA strukturag/libheif ..."
-    sudo add-apt-repository -y ppa:strukturag/libheif
-    UPDATE_APT=1
 fi
 
 if [ ! -z "$INSTALL_PACKAGES" ]; then
@@ -195,9 +181,6 @@ elif [ "$MINGW" == "64" ]; then
 fi
 
 if [ "$WITH_DAV1D" = "1" ]; then
-    pip3 install --user meson
-
-    export PATH="$PATH:$HOME/.local/bin"
     cd third-party
     sh -e dav1d.cmd # dav1d does not support this option anymore: -Denable_avx512=false
     cd ..

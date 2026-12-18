@@ -20,6 +20,7 @@
 
 
 #include "compression.h"
+#include "security_limits.h"
 
 
 #if HAVE_ZLIB
@@ -80,13 +81,31 @@ std::vector<uint8_t> compress(const uint8_t* input, size_t size, int windowSize)
 }
 
 
-Error do_inflate(const std::vector<uint8_t>& compressed_input, int windowSize, std::vector<uint8_t> *output)
+Result<std::vector<uint8_t>> do_inflate(const std::vector<uint8_t>& compressed_input, int windowSize,
+                                        const heif_security_limits* limits,
+                                        uint64_t max_output_size,
+                                        MetadataDecompressionBudget* work_budget)
 {
+  if (work_budget && work_budget->exhausted()) {
+    return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
+                 "Total metadata decompression budget exceeded");
+  }
+  if (compressed_input.empty()) {
+    return Error(heif_error_Invalid_input, heif_suberror_Decompression_invalid_data,
+                 "Empty zlib compressed data.");
+  }
+
+  std::vector<uint8_t> output;
+
+  // Track the growth of `output` against the security limits. Without this, a
+  // high-ratio "decompression bomb" would expand a few KB of input into GBs of
+  // output, bypassing max_memory_block_size / max_total_memory (GHSA-24wx-9w62-c96w).
+  MemoryHandle output_memory_handle;
 
   // decompress data with zlib
 
-  const int outBufferSize = 8192;
-  uint8_t dst[outBufferSize];
+  std::vector<uint8_t> dst;
+  dst.resize(8192);
 
   z_stream strm;
   memset(&strm, 0, sizeof(z_stream));
@@ -94,8 +113,8 @@ Error do_inflate(const std::vector<uint8_t>& compressed_input, int windowSize, s
   strm.avail_in = (int)compressed_input.size();
   strm.next_in = (Bytef*) compressed_input.data();
 
-  strm.avail_out = outBufferSize;
-  strm.next_out = (Bytef*) dst;
+  strm.avail_out = (uInt)dst.size();
+  strm.next_out = (Bytef*) dst.data();
 
   strm.zalloc = Z_NULL;
   strm.zfree = Z_NULL;
@@ -106,33 +125,78 @@ Error do_inflate(const std::vector<uint8_t>& compressed_input, int windowSize, s
   err = inflateInit2(&strm, windowSize);
   if (err != Z_OK) {
     std::stringstream sstr;
-    sstr << "Error initialising zlib inflate: " << strm.msg << " (" << err << ")\n";
+    sstr << "Error initialising zlib inflate: " << (strm.msg ? strm.msg : "NULL") << " (" << err << ")\n";
     return Error(heif_error_Memory_allocation_error, heif_suberror_Compression_initialisation_error, sstr.str());
   }
 
   do {
-    strm.next_out = dst;
-    strm.avail_out = outBufferSize;
+    strm.avail_out = (uInt)dst.size();
+    strm.next_out = (Bytef*) dst.data();
 
-    err = inflate(&strm, Z_FINISH);
-    if (err == Z_BUF_ERROR || err == Z_OK) {
-      // this is the usual case when we run out of buffer space
-      // -> do nothing
+    err = inflate(&strm, Z_NO_FLUSH);
+
+    // Charge produced bytes even if the stream subsequently fails validation
+    // or the caller rejects the output size.
+    size_t n_new_bytes = dst.size() - strm.avail_out;
+    if (work_budget && !work_budget->consume(n_new_bytes)) {
+      inflateEnd(&strm);
+      return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
+                   "Total metadata decompression budget exceeded");
     }
-    else if (err == Z_NEED_DICT || err == Z_DATA_ERROR || err == Z_STREAM_ERROR) {
+
+    if (err == Z_BUF_ERROR) {
+      if (strm.avail_in == 0) {
+        // All input consumed; decompression is complete even without Z_STREAM_END
+        break;
+      }
+
+      // Grow the scratch buffer so inflate() can make progress. Bound its growth
+      // against the per-block security limit so a pathological stream cannot force
+      // an unbounded scratch allocation (the accumulated output is bounded
+      // separately, via output_memory_handle below).
+      size_t new_size = dst.size() * 2;
+      if (limits && limits->max_memory_block_size != 0 && new_size > limits->max_memory_block_size) {
+        inflateEnd(&strm);
+        return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
+                     "zlib inflate scratch buffer exceeds the maximum block size");
+      }
+
+      dst.resize(new_size);
+      strm.next_out = dst.data();
+      strm.avail_out = (uInt)dst.size();
+      continue;
+    }
+
+    if (err == Z_NEED_DICT || err == Z_DATA_ERROR || err == Z_STREAM_ERROR) {
+      inflateEnd(&strm);
       std::stringstream sstr;
-      sstr << "Error performing zlib inflate: " << strm.msg << " (" << err << ")\n";
+      sstr << "Error performing zlib inflate: " << (strm.msg ? strm.msg : "NULL") << " (" << err << ")\n";
       return Error(heif_error_Invalid_input, heif_suberror_Decompression_invalid_data, sstr.str());
     }
 
-    // append decoded data to output
-    output->insert(output->end(), dst, dst + outBufferSize - strm.avail_out);
+    // account for and append decoded data to output
+
+    // Stop as soon as there is more data than the caller expects. This keeps a
+    // decompression bomb from inflating up to the security limits when the size
+    // of the decompressed data is known in advance (GHSA-fcmw-5764-7rq8).
+    if (n_new_bytes > max_output_size - output.size()) {
+      inflateEnd(&strm);
+      return Error(heif_error_Invalid_input, heif_suberror_Decompression_invalid_data,
+                   "Decompressed zlib/deflate data is larger than expected.");
+    }
+
+    if (Error memErr = output_memory_handle.alloc(n_new_bytes, limits, "zlib/deflate decompression output")) {
+      inflateEnd(&strm);
+      return memErr;
+    }
+
+    output.insert(output.end(), dst.begin(), dst.begin() + n_new_bytes);
   } while (err != Z_STREAM_END);
 
 
   inflateEnd(&strm);
 
-  return Error::Ok;
+  return output;
 }
 
 std::vector<uint8_t> compress_zlib(const uint8_t* input, size_t size)
@@ -146,13 +210,19 @@ std::vector<uint8_t> compress_deflate(const uint8_t* input, size_t size)
 }
 
 
-Error decompress_zlib(const std::vector<uint8_t>& compressed_input, std::vector<uint8_t> *output)
+Result<std::vector<uint8_t>> decompress_zlib(const std::vector<uint8_t>& compressed_input,
+                                             const heif_security_limits* limits,
+                                             uint64_t max_output_size,
+                                             MetadataDecompressionBudget* work_budget)
 {
-  return do_inflate(compressed_input, 15, output);
+  return do_inflate(compressed_input, 15, limits, max_output_size, work_budget);
 }
 
-Error decompress_deflate(const std::vector<uint8_t>& compressed_input, std::vector<uint8_t> *output)
+Result<std::vector<uint8_t>> decompress_deflate(const std::vector<uint8_t>& compressed_input,
+                                                const heif_security_limits* limits,
+                                                uint64_t max_output_size,
+                                                MetadataDecompressionBudget* work_budget)
 {
-  return do_inflate(compressed_input, -15, output);
+  return do_inflate(compressed_input, -15, limits, max_output_size, work_budget);
 }
 #endif

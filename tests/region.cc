@@ -24,8 +24,8 @@
   SOFTWARE.
 */
 
-#include "catch.hpp"
-#include "libheif/api_structs.h"
+#include "catch_amalgamated.hpp"
+#include "api_structs.h"
 #include "libheif/heif.h"
 #include "test-config.h"
 #include "test_utils.h"
@@ -35,6 +35,11 @@
 
 
 TEST_CASE("no regions") {
+  // skip test if we do not have the uncompressed codec
+  if (!heif_have_decoder_for_format(heif_compression_uncompressed)) {
+    SKIP("Skipping test because uncompressed codec is not compiled.");
+  }
+
   auto context = get_context_for_test_file("uncompressed_comp_RGB.heif");
   heif_image_handle *handle = get_primary_image_handle(context);
   int num_region_items = heif_image_handle_get_number_of_region_items(handle);
@@ -445,6 +450,135 @@ TEST_CASE("create inline mask region from data") {
 }
 
 
+TEST_CASE("inline mask region followed by another region") {
+  // Regression test: when an inline mask is not the last region in a region_item,
+  // the parser must advance the data offset past the mask bytes so that the next
+  // region is read from the correct position. Prior to the fix, the trailing
+  // std::copy of the mask data did not increment *dataOffset, causing the next
+  // region to be misparsed or skipped.
+  struct heif_error err;
+
+  heif_image* img;
+  uint32_t input_width = 1280;
+  uint32_t input_height = 1024;
+  heif_image_create(input_width, input_height, heif_colorspace_YCbCr,
+                    heif_chroma_420, &img);
+  fill_new_plane(img, heif_channel_Y, input_width, input_height);
+  fill_new_plane(img, heif_channel_Cb, (input_width + 1) / 2,
+                 (input_height + 1) / 2);
+  fill_new_plane(img, heif_channel_Cr, (input_width + 1) / 2,
+                 (input_height + 1) / 2);
+
+  heif_context* ctx = heif_context_alloc();
+  heif_encoder* enc;
+  err = heif_context_get_encoder_for_format(ctx, heif_compression_AV1, &enc);
+  REQUIRE(err.code == heif_error_Ok);
+
+  struct heif_encoding_options* options;
+  options = heif_encoding_options_alloc();
+  options->macOS_compatibility_workaround = false;
+  options->macOS_compatibility_workaround_no_nclx_profile = false;
+  options->image_orientation = heif_orientation_normal;
+
+  heif_image_handle* handle;
+  err = heif_context_encode_image(ctx, img, enc, options, &handle);
+  REQUIRE(err.code == heif_error_Ok);
+
+  struct heif_region_item* region_item;
+  err = heif_image_handle_add_region_item(handle, input_width, input_height,
+                                          &region_item);
+  REQUIRE(err.code == heif_error_Ok);
+
+  // Inline mask region (not the last region in this item).
+  std::vector<uint8_t> mask_data((64 * 3) / 8);
+  mask_data[0] = 0x80;
+  mask_data[2] = 0x7f;
+  mask_data[10] = 0x3e;
+  mask_data[18] = 0x1d;
+  mask_data[23] = 0x01;
+  err = heif_region_item_add_region_inline_mask_data(
+      region_item, 20, 50, 64, 3, mask_data.data(), mask_data.size(), NULL);
+  REQUIRE(err.code == heif_error_Ok);
+
+  // A rectangle following the inline mask. With the bug, the parser would
+  // read this region's fields from inside the mask data and either misparse
+  // or treat the type byte as unknown and skip it.
+  err = heif_region_item_add_region_rectangle(region_item, 370, 420, 10, 16, NULL);
+  REQUIRE(err.code == heif_error_Ok);
+
+  // A point as a third region, to detect any offset slippage that might still
+  // leave room for a misparse to "land" on a valid type.
+  err = heif_region_item_add_region_point(region_item, 11, 22, NULL);
+  REQUIRE(err.code == heif_error_Ok);
+
+  err = heif_context_write_to_file(ctx, "regions_mask_inline_followed.heif");
+  REQUIRE(err.code == heif_error_Ok);
+
+  heif_region_item_release(region_item);
+  heif_image_handle_release(handle);
+  heif_encoder_release(enc);
+  heif_encoding_options_free(options);
+  heif_context_free(ctx);
+  heif_image_release(img);
+
+  heif_context* readbackCtx = get_context_for_local_file("regions_mask_inline_followed.heif");
+  heif_image_handle* readbackHandle = get_primary_image_handle(readbackCtx);
+  int num_region_items = heif_image_handle_get_number_of_region_items(readbackHandle);
+  REQUIRE(num_region_items == 1);
+  std::vector<heif_item_id> region_item_ids(num_region_items);
+  int num_returned = heif_image_handle_get_list_of_region_item_ids(
+      readbackHandle, region_item_ids.data(), num_region_items);
+  REQUIRE(num_returned == 1);
+  heif_region_item* in_region_item;
+  err = heif_context_get_region_item(readbackCtx, region_item_ids[0], &in_region_item);
+  REQUIRE(err.code == heif_error_Ok);
+
+  int num_regions = heif_region_item_get_number_of_regions(in_region_item);
+  REQUIRE(num_regions == 3);
+
+  std::vector<heif_region*> regions(num_regions);
+  int num_regions_returned = heif_region_item_get_list_of_regions(
+      in_region_item, regions.data(), (int)(regions.size()));
+  REQUIRE(num_regions_returned == num_regions);
+
+  // First region: inline mask
+  REQUIRE(heif_region_get_type(regions[0]) == heif_region_type_inline_mask);
+  int32_t x, y;
+  uint32_t width, height;
+  size_t data_len = heif_region_get_inline_mask_data_len(regions[0]);
+  std::vector<uint8_t> mask_data_in(data_len);
+  err = heif_region_get_inline_mask_data(regions[0], &x, &y, &width, &height, mask_data_in.data());
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(x == 20);
+  REQUIRE(y == 50);
+  REQUIRE(width == 64);
+  REQUIRE(height == 3);
+
+  // Second region: rectangle — must be readable with correct values, which
+  // requires the inline-mask parser to have advanced *dataOffset past the
+  // mask bytes.
+  REQUIRE(heif_region_get_type(regions[1]) == heif_region_type_rectangle);
+  err = heif_region_get_rectangle(regions[1], &x, &y, &width, &height);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(x == 370);
+  REQUIRE(y == 420);
+  REQUIRE(width == 10);
+  REQUIRE(height == 16);
+
+  // Third region: point.
+  REQUIRE(heif_region_get_type(regions[2]) == heif_region_type_point);
+  err = heif_region_get_point(regions[2], &x, &y);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(x == 11);
+  REQUIRE(y == 22);
+
+  heif_region_release_many(regions.data(), (int)(regions.size()));
+  heif_region_item_release(in_region_item);
+  heif_image_handle_release(readbackHandle);
+  heif_context_free(readbackCtx);
+}
+
+
 TEST_CASE("create inline mask region from image") {
   struct heif_error err;
 
@@ -580,4 +714,362 @@ TEST_CASE("create inline mask region from image") {
   heif_region_item_release(in_region_item);
   heif_image_handle_release(readbackHandle);
   heif_context_free(readbackCtx);
+}
+
+
+TEST_CASE("inline mask region from oversized image is cropped") {
+  // Regression test for GHSA-5hqq-636x-r3cr: when the source mask image is
+  // larger than the declared region, the old code sized the destination mask
+  // buffer from the region dimensions but indexed writes by the source image
+  // dimensions, causing a heap out-of-bounds write. Per the documented API
+  // contract the source image must be cropped to the region instead.
+  struct heif_error err;
+
+  heif_context* ctx = heif_context_alloc();
+  heif_encoder* enc;
+  err = heif_context_get_encoder_for_format(ctx, heif_compression_AV1, &enc);
+  REQUIRE(err.code == heif_error_Ok);
+
+  uint32_t input_width = 64;
+  uint32_t input_height = 64;
+  heif_image* img;
+  heif_image_create(input_width, input_height, heif_colorspace_YCbCr,
+                    heif_chroma_420, &img);
+  fill_new_plane(img, heif_channel_Y, input_width, input_height);
+  fill_new_plane(img, heif_channel_Cb, (input_width + 1) / 2, (input_height + 1) / 2);
+  fill_new_plane(img, heif_channel_Cr, (input_width + 1) / 2, (input_height + 1) / 2);
+
+  heif_image_handle* handle;
+  err = heif_context_encode_image(ctx, img, enc, nullptr, &handle);
+  REQUIRE(err.code == heif_error_Ok);
+
+  struct heif_region_item* region_item;
+  err = heif_image_handle_add_region_item(handle, input_width, input_height, &region_item);
+  REQUIRE(err.code == heif_error_Ok);
+
+  // Source mask image (64x64) much larger than the declared region (8x2).
+  // With the bug this writes ~4 KiB into a 2-byte buffer.
+  heif_image* mask_image;
+  heif_image_create(64, 64, heif_colorspace_monochrome, heif_chroma_monochrome, &mask_image);
+  err = heif_image_add_plane(mask_image, heif_channel_Y, 64, 64, 8);
+  REQUIRE(err.code == heif_error_Ok);
+  int stride;
+  uint8_t* p = heif_image_get_plane(mask_image, heif_channel_Y, &stride);
+  memset(p, 0, 64 * stride);
+  p[0] = 0x80;              // region pixel (0,0) -> set
+  p[7] = 0x80;              // region pixel (7,0) -> set
+  p[stride + 0] = 0x80;     // region pixel (0,1) -> set
+  // Pixels outside the 8x2 region must be cropped away. With the old code these
+  // would corrupt the in-bounds result (p[10]) or write out of bounds (p[2*stride]):
+  p[10] = 0x80;             // (10,0) beyond declared width
+  p[2 * stride + 0] = 0x80; // (0,2) beyond declared height
+
+  heif_region* out_region = nullptr;
+  err = heif_region_item_add_region_inline_mask(region_item, 20, 50, 8, 2, mask_image, &out_region);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(out_region != nullptr);
+
+  size_t data_len = heif_region_get_inline_mask_data_len(out_region);
+  REQUIRE(data_len == 2); // (8*2+7)/8 = 2 bytes
+
+  std::vector<uint8_t> mask_data_in(data_len);
+  int32_t x, y;
+  uint32_t width, height;
+  err = heif_region_get_inline_mask_data(out_region, &x, &y, &width, &height, mask_data_in.data());
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(x == 20);
+  REQUIRE(y == 50);
+  REQUIRE(width == 8);
+  REQUIRE(height == 2);
+  // Destination bits, row-major over the 8x2 region:
+  //   (0,0)=index0 -> 0x80, (7,0)=index7 -> 0x01  => byte0 = 0x81
+  //   (0,1)=index8 -> 0x80                         => byte1 = 0x80
+  // The cropped-away pixels (10,0) and (0,2) must not appear. The old code
+  // would instead set byte1 = 0x20 (from the source pixel at x=10) and write
+  // the region's second row out of bounds.
+  REQUIRE(mask_data_in[0] == 0x81);
+  REQUIRE(mask_data_in[1] == 0x80);
+
+  heif_region_release(out_region);
+  heif_image_release(mask_image);
+  heif_region_item_release(region_item);
+  heif_image_handle_release(handle);
+  heif_encoder_release(enc);
+  heif_context_free(ctx);
+  heif_image_release(img);
+}
+
+
+TEST_CASE("inline mask region data length must match region geometry") {
+  // Regression test for GHSA-p58j-h3vm-3fp5: heif_region_item_add_region_inline_mask_data()
+  // stored the caller-supplied buffer verbatim without checking that it holds at least
+  // (width*height+7)/8 bytes. heif_region_get_mask_image() derives the number of mask
+  // bytes to read from the region geometry, so an undersized buffer led to a heap
+  // out-of-bounds read whose bytes were copied into the returned mask image.
+  struct heif_error err;
+
+  heif_context* ctx = heif_context_alloc();
+  heif_encoder* enc;
+  err = heif_context_get_encoder_for_format(ctx, heif_compression_AV1, &enc);
+  REQUIRE(err.code == heif_error_Ok);
+
+  uint32_t input_width = 64;
+  uint32_t input_height = 64;
+  heif_image* img;
+  heif_image_create(input_width, input_height, heif_colorspace_YCbCr,
+                    heif_chroma_420, &img);
+  fill_new_plane(img, heif_channel_Y, input_width, input_height);
+  fill_new_plane(img, heif_channel_Cb, (input_width + 1) / 2, (input_height + 1) / 2);
+  fill_new_plane(img, heif_channel_Cr, (input_width + 1) / 2, (input_height + 1) / 2);
+
+  heif_image_handle* handle;
+  err = heif_context_encode_image(ctx, img, enc, nullptr, &handle);
+  REQUIRE(err.code == heif_error_Ok);
+
+  struct heif_region_item* region_item;
+  err = heif_image_handle_add_region_item(handle, input_width, input_height, &region_item);
+  REQUIRE(err.code == heif_error_Ok);
+
+  // A 64x3 region needs (64*3+7)/8 = 24 bytes of mask data.
+  const uint32_t region_width = 64;
+  const uint32_t region_height = 3;
+  const size_t required_len = (region_width * region_height + 7) / 8;
+  REQUIRE(required_len == 24);
+
+  heif_region* out_region = nullptr;
+
+  // Only 1 byte instead of 24. With the bug this was accepted and rendering the
+  // mask afterwards read 23 bytes past the end of the 1-byte allocation.
+  std::vector<uint8_t> short_mask_data(1, 0xff);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     short_mask_data.data(), short_mask_data.size(),
+                                                     &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+
+  // Off by one (23 of 24 bytes) must be rejected as well.
+  std::vector<uint8_t> almost_mask_data(required_len - 1, 0xff);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     almost_mask_data.data(), almost_mask_data.size(),
+                                                     &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+
+  // The file parser rejects zero-sized inline masks, so the writer must not produce them.
+  std::vector<uint8_t> mask_data(required_len, 0x00);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, 0, region_height,
+                                                     mask_data.data(), mask_data.size(), &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, 0,
+                                                     mask_data.data(), mask_data.size(), &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+
+  // NULL mask data.
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     nullptr, required_len, &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+
+  // None of the rejected calls may have added a region.
+  REQUIRE(heif_region_item_get_number_of_regions(region_item) == 0);
+
+  // A buffer of exactly the required size is accepted and can be rendered as a mask image.
+  mask_data[0] = 0x80;  // pixel (0,0)
+  mask_data[23] = 0x01; // pixel (63,2), the very last pixel of the region
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     mask_data.data(), mask_data.size(), &out_region);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(out_region != nullptr);
+  REQUIRE(heif_region_get_inline_mask_data_len(out_region) == required_len);
+
+  int32_t x, y;
+  uint32_t width, height;
+  heif_image* mask_image = nullptr;
+  err = heif_region_get_mask_image(out_region, &x, &y, &width, &height, &mask_image);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(mask_image != nullptr);
+  REQUIRE(x == 20);
+  REQUIRE(y == 50);
+  REQUIRE(width == 64);
+  REQUIRE(height == 3);
+  int stride;
+  const uint8_t* p = heif_image_get_plane_readonly(mask_image, heif_channel_Y, &stride);
+  REQUIRE(p[0] == 0xff);
+  REQUIRE(p[1] == 0x00);
+  REQUIRE(p[2 * stride + 62] == 0x00);
+  REQUIRE(p[2 * stride + 63] == 0xff);
+  heif_image_release(mask_image);
+  heif_region_release(out_region);
+  out_region = nullptr;
+
+  // A buffer larger than required is rejected as well: a surplus indicates that the
+  // caller's geometry and mask data disagree. (Silently keeping only the canonical
+  // prefix would also risk desynchronizing the on-disk parsing of following regions,
+  // since the format stores exactly (width*height+7)/8 bytes.)
+  std::vector<uint8_t> long_mask_data(required_len + 8, 0xaa);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     long_mask_data.data(), long_mask_data.size(),
+                                                     &out_region);
+  REQUIRE(err.code != heif_error_Ok);
+  REQUIRE(out_region == nullptr);
+
+  // Add a second, correctly-sized inline mask so the round-trip below exercises
+  // parsing of multiple consecutive inline-mask regions.
+  std::vector<uint8_t> mask_data2(required_len, 0xaa);
+  err = heif_region_item_add_region_inline_mask_data(region_item, 20, 50, region_width, region_height,
+                                                     mask_data2.data(), mask_data2.size(), &out_region);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(out_region != nullptr);
+  REQUIRE(heif_region_get_inline_mask_data_len(out_region) == required_len);
+  heif_region_release(out_region);
+
+  err = heif_region_item_add_region_point(region_item, 5, 7, nullptr);
+  REQUIRE(err.code == heif_error_Ok);
+
+  err = heif_context_write_to_file(ctx, "regions_mask_inline_data_lengths.heif");
+  REQUIRE(err.code == heif_error_Ok);
+
+  heif_region_item_release(region_item);
+  heif_image_handle_release(handle);
+  heif_encoder_release(enc);
+  heif_context_free(ctx);
+  heif_image_release(img);
+
+  // Read the file back: all three regions must still be parsable and intact.
+  heif_context* readbackCtx = get_context_for_local_file("regions_mask_inline_data_lengths.heif");
+  heif_image_handle* readbackHandle = get_primary_image_handle(readbackCtx);
+  REQUIRE(heif_image_handle_get_number_of_region_items(readbackHandle) == 1);
+  heif_item_id region_item_id;
+  REQUIRE(heif_image_handle_get_list_of_region_item_ids(readbackHandle, &region_item_id, 1) == 1);
+  heif_region_item* in_region_item;
+  err = heif_context_get_region_item(readbackCtx, region_item_id, &in_region_item);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(heif_region_item_get_number_of_regions(in_region_item) == 3);
+  heif_region* regions[3];
+  REQUIRE(heif_region_item_get_list_of_regions(in_region_item, regions, 3) == 3);
+  REQUIRE(heif_region_get_type(regions[0]) == heif_region_type_inline_mask);
+  REQUIRE(heif_region_get_type(regions[1]) == heif_region_type_inline_mask);
+  REQUIRE(heif_region_get_type(regions[2]) == heif_region_type_point);
+  REQUIRE(heif_region_get_inline_mask_data_len(regions[0]) == required_len);
+  REQUIRE(heif_region_get_inline_mask_data_len(regions[1]) == required_len);
+
+  std::vector<uint8_t> mask_data_in(required_len);
+  err = heif_region_get_inline_mask_data(regions[1], &x, &y, &width, &height, mask_data_in.data());
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(width == 64);
+  REQUIRE(height == 3);
+  REQUIRE(mask_data_in[0] == 0xaa);
+  REQUIRE(mask_data_in[23] == 0xaa);
+
+  int32_t px, py;
+  err = heif_region_get_point(regions[2], &px, &py);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(px == 5);
+  REQUIRE(py == 7);
+
+  heif_region_release_many(regions, 3);
+  heif_region_item_release(in_region_item);
+  heif_image_handle_release(readbackHandle);
+  heif_context_free(readbackCtx);
+}
+
+
+TEST_CASE("polygon and polyline point arguments are validated") {
+  // Regression test for GHSA-prcj-g5xh-rw95.
+  //
+  // heif_region_item_add_region_polygon() and heif_region_item_add_region_polyline()
+  // read 2*nPoints values from the caller's array. The library has no way to check
+  // the real size of that array (that is the caller's responsibility, as documented
+  // in heif_regions.h), but it must reject the inconsistent argument combinations
+  // it can detect instead of crashing: a negative point count used to be converted
+  // to a huge size_t in std::vector::resize() and aborted the process with an
+  // uncaught std::length_error, and a NULL array was dereferenced.
+
+  auto context = get_context_for_test_file("rainbow-451x461.heic");
+  heif_image_handle* handle = get_primary_image_handle(context);
+
+  heif_region_item* region_item;
+  heif_error err = heif_image_handle_add_region_item(handle, 451, 461, &region_item);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(heif_region_item_get_number_of_regions(region_item) == 0);
+
+  int32_t pts[6] = {10, 20, 30, 20, 30, 40};
+
+  // On failure, `out_region` must be reset to NULL so that callers never see a
+  // dangling or uninitialized pointer. Start from a non-NULL sentinel to verify this.
+  heif_region sentinel;
+  heif_region* region;
+
+  // --- negative point count ---
+
+  region = &sentinel;
+  err = heif_region_item_add_region_polygon(region_item, pts, -1, &region);
+  REQUIRE(err.code == heif_error_Usage_error);
+  REQUIRE(err.subcode == heif_suberror_Invalid_parameter_value);
+  REQUIRE(region == nullptr);
+
+  region = &sentinel;
+  err = heif_region_item_add_region_polyline(region_item, pts, -1, &region);
+  REQUIRE(err.code == heif_error_Usage_error);
+  REQUIRE(err.subcode == heif_suberror_Invalid_parameter_value);
+  REQUIRE(region == nullptr);
+
+  region = &sentinel;
+  err = heif_region_item_add_region_polygon(region_item, pts, INT32_MIN, &region);
+  REQUIRE(err.code == heif_error_Usage_error);
+  REQUIRE(err.subcode == heif_suberror_Invalid_parameter_value);
+  REQUIRE(region == nullptr);
+
+  // --- NULL point array with a non-zero count ---
+
+  region = &sentinel;
+  err = heif_region_item_add_region_polygon(region_item, nullptr, 3, &region);
+  REQUIRE(err.code == heif_error_Usage_error);
+  REQUIRE(err.subcode == heif_suberror_Null_pointer_argument);
+  REQUIRE(region == nullptr);
+
+  region = &sentinel;
+  err = heif_region_item_add_region_polyline(region_item, nullptr, 2, &region);
+  REQUIRE(err.code == heif_error_Usage_error);
+  REQUIRE(err.subcode == heif_suberror_Null_pointer_argument);
+  REQUIRE(region == nullptr);
+
+  // The out_region argument is optional, the checks must also work without it.
+  err = heif_region_item_add_region_polygon(region_item, nullptr, 3, nullptr);
+  REQUIRE(err.code == heif_error_Usage_error);
+  err = heif_region_item_add_region_polygon(region_item, pts, -1, nullptr);
+  REQUIRE(err.code == heif_error_Usage_error);
+
+  // None of the failed calls may have added a region.
+  REQUIRE(heif_region_item_get_number_of_regions(region_item) == 0);
+
+  // --- valid calls still work and the points round-trip ---
+
+  region = nullptr;
+  err = heif_region_item_add_region_polygon(region_item, pts, 3, &region);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(region != nullptr);
+  REQUIRE(heif_region_get_type(region) == heif_region_type_polygon);
+  REQUIRE(heif_region_get_polygon_num_points(region) == 3);
+  int32_t out[6] = {0};
+  err = heif_region_get_polygon_points(region, out);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(memcmp(out, pts, sizeof(pts)) == 0);
+  heif_region_release(region);
+
+  region = nullptr;
+  err = heif_region_item_add_region_polyline(region_item, pts, 2, &region);
+  REQUIRE(err.code == heif_error_Ok);
+  REQUIRE(region != nullptr);
+  REQUIRE(heif_region_get_type(region) == heif_region_type_polyline);
+  REQUIRE(heif_region_get_polyline_num_points(region) == 2);
+  heif_region_release(region);
+
+  REQUIRE(heif_region_item_get_number_of_regions(region_item) == 2);
+
+  heif_region_item_release(region_item);
+  heif_image_handle_release(handle);
+  heif_context_free(context);
 }
